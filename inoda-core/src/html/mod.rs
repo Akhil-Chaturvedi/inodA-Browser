@@ -6,6 +6,14 @@
 //! will diverge from full browsers where the specification's tree builder would
 //! apply foster parenting, implied elements, adoption agency steps, etc.
 //!
+//! **Design decision — non-compliant parser:** Full WHATWG tree construction
+//! (implied end tags, adoption agency, `<li>`/`<p>` scoping) would add thousands
+//! of lines of spec-mandated edge case handling. For the embedded HMI target where
+//! HTML is host-generated (not arbitrary web content), the simplified parser is
+//! correct for well-structured input. If rendering arbitrary web content becomes a
+//! requirement, replace this module with a proper tree builder (e.g., `lol_html` or
+//! a custom implementation on top of `html5gum` tokens).
+//!
 //! Uses `html5gum` to stream tokens into the `generational_arena`-backed
 //! `Document` in a single pass. Implicit tag auto-closing walks up the
 //! ancestor chain to find the matching tag before block-level boundaries.

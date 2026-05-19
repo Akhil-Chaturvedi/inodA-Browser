@@ -70,16 +70,22 @@ pub struct IndexedRule {
 
 /// Stylesheet with selector rules placed in lookup buckets for the cascade.
 ///
-/// **Single-bucket indexing (fragility):** each rule is stored in **at most one**
+/// **Design decision — single-bucket indexing:** each rule is stored in **at most one**
 /// of `by_id`, `by_class`, `by_tag`, or `universal` — see [`StyleSheet::add_rule`].
 /// Priority is ID, else first class seen in the subject compound, else tag, else
-/// universal. Rules are **not** duplicated across multiple class keys. A compound
-/// such as `.a.b` is indexed only under the first class taken from `parts`, so an
-/// element that matches only via the other class token never pulls that rule into
-/// the cascade merge. Matching still rejects non-matching candidates from buckets
-/// that were consulted; it cannot apply rules that were never indexed under any key
-/// gathered for the element. Any change to `add_rule` must stay consistent with
-/// how `compute_styles` collects bucket slices.
+/// universal. Rules are **not** duplicated across multiple class keys.
+///
+/// **This produces no false negatives.** During the cascade, `compute_styles` queries
+/// ALL class buckets for every class on the element. An element matching `.btn.primary`
+/// MUST have "btn" in its class list. Since the rule is indexed under "btn" (the first
+/// class), the element finds it when querying `by_class["btn"]`. `match_complex_selector`
+/// then verifies all parts of the compound. Class order on the element is irrelevant —
+/// `class="primary btn"` still queries `by_class["btn"]` and finds the rule. Multi-bucket
+/// indexing would create duplicate entries requiring deduplication — unnecessary complexity
+/// for zero correctness benefit.
+///
+/// Any change to `add_rule` must stay consistent with how `compute_styles` collects
+/// bucket slices.
 #[derive(Debug, Default, Clone)]
 pub struct StyleSheet {
     pub by_id: std::collections::HashMap<String, Vec<IndexedRule>>,

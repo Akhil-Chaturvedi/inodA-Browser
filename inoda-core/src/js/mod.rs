@@ -27,8 +27,20 @@
 //! Event dispatching fires target-level listeners first, then document-level
 //! listeners (minimal propagation covering the most common event pattern).
 //!
-//! The Document is held behind `Rc<RefCell<Document>>` for single-threaded access.
-//! All JS operations are synchronous and serialized through this lock.
+//! **Design decision — `Rc<RefCell<Document>>`:** The Document is held behind
+//! `Rc<RefCell<Document>>` rather than `Arc<Mutex<Document>>` because QuickJS is
+//! single-threaded. All JS operations are synchronous and serialized through the
+//! RefCell borrow. Reentrancy (a JS callback triggering another borrow) would panic,
+//! but the cooperative event loop architecture prevents this: `pump()` fires one
+//! callback at a time, and `dispatch_event` borrows for hit-test, releases, then
+//! borrows for JS execution. No callback can overlap with another borrow.
+//!
+//! **Design decision — dual FinalizationRegistry:** `__nodeRegistry` and
+//! `__ephemeralRegistry` pair every `js_handles += 1` with exactly one GC decrement.
+//! Per the JS spec, FinalizationRegistry callbacks are not guaranteed to fire. The
+//! `collect_garbage()` sweep (called every 60 pump ticks) handles nodes where GC
+//! callbacks were missed. This is adequate for embedded HMI where DOM mutations are
+//! infrequent and memory pressure is bounded by the small document size.
 //!
 //! Initialization is fallible: use [`JsEngine::try_new`] and handle [`JsEngineError`].
 //! Every `js_handles += 1` from a raw DOM getter must be paired with exactly one

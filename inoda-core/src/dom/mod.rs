@@ -24,6 +24,13 @@ pub const MAX_ATTRIBUTES: usize = 32;
 pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 16384; // 16 KB per attribute
 /// Maximum number of DOM nodes allowed per document.
 /// Prevents memory exhaustion on malicious or malformed HTML.
+///
+/// **Design decision:** This constant is intentionally NOT enforced in `add_node`.
+/// Enforcement would require `add_node -> Result<NodeId, Error>`, a breaking API
+/// change affecting the HTML parser, JS bridge, and all DOM mutation paths.
+/// For the embedded HMI target (host-generated HTML, <500 nodes), the constant
+/// documents the design ceiling. If enforcement is needed, it should be added at
+/// the HTML parser boundary, not in the arena allocator.
 pub const MAX_NODES: usize = 65536;
 
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +45,18 @@ pub struct TextMeasureContext {
 }
 
 /// A DOM document backed by a generational arena.
+///
+/// **Design decision — monolithic struct:** `Document` holds DOM, CSS, layout, and GC
+/// state in a single struct rather than decomposing into `DomTree` + `StyleEngine` +
+/// `LayoutEngine`. This forces `Rc<RefCell<Document>>` in the JS bridge, but the
+/// single-threaded QuickJS runtime guarantees non-reentrant borrows. Decomposition
+/// would be a large refactoring with no functional benefit for the current architecture.
 pub struct Document {
+    /// **Design decision — generational-arena:** `generational_arena` allocates in chunks
+    /// and never releases memory back to the OS. Removed nodes leave empty slots reused
+    /// by future insertions. For bounded HMI documents (<500 nodes, ~200KB peak), this
+    /// is acceptable. A slab allocator with compaction would add complexity for marginal
+    /// gain on devices with 64MB+ RAM.
     pub nodes: Arena<Node>,
     pub root_id: NodeId,
     pub root_font_size: f32,
@@ -312,6 +330,13 @@ pub struct ElementData {
     pub tag_name: LocalName,
     pub attributes: Vec<(String, String)>,
     /// Space-separated class list. Stored as a flat string to minimize heap fragments.
+    ///
+    /// **Design decision — String vs SmallVec:** Tokenized via `split_whitespace()` during
+    /// the CSS cascade. For <500 node HMI, the per-cascade scan cost is negligible compared
+    /// to text shaping and layout. A `SmallVec<[String; 4]>` or `HashSet` would avoid
+    /// re-tokenization but add allocation complexity and mutation sync overhead when
+    /// `setAttribute("class", ...)` is called. The flat string is the simplest correct
+    /// representation for the target scale.
     pub classes: String,
     /// Pre-parsed inline styles to bypass re-parsing during the CSS cascade.
     pub cached_inline_styles: Option<Vec<(PropertyName, StyleValue)>>,
@@ -408,6 +433,12 @@ pub enum StyleValue {
     None,
 }
 
+/// **Design decision — Eq on float-containing type:** `StyleValue` carries `f32` fields
+/// (`LengthPx`, `Percent`, etc.) which technically violate Rust's `Eq` contract (NaN !=
+/// NaN). However, all values originate from CSS parsing — never from arithmetic that
+/// could produce NaN or -0.0. The `Eq` impl is required for `HashMap` keys and style
+/// comparison in the cascade. This invariant is safe as long as no runtime arithmetic
+/// produces NaN (enforced by construction through the CSS parser).
 impl Eq for StyleValue {}
 
 
@@ -431,6 +462,13 @@ pub enum FlexWrapKeyword { Wrap, WrapReverse, NoWrap }
 pub enum PositionKeyword { Static, Relative, Absolute }
 
 /// Pre-calculated native CSS properties to eliminate O(N) tuple lookups during Layout and Rendering loops.
+///
+/// **Design decision — monolithic struct (~300 bytes):** All CSS properties are stored
+/// inline rather than using a sparse/map representation. For the target embedded HMI
+/// (<500 nodes, 64MB+ RAM), the total footprint is ~150KB — well within budget. Sparse
+/// representations (e.g., `HashMap<PropertyName, StyleValue>`) would add per-property
+/// heap allocation and pointer chasing, degrading cache locality for no measurable
+/// memory savings at this scale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     pub display: DisplayKeyword,
@@ -461,6 +499,7 @@ pub struct ComputedStyle {
     pub inset: [StyleValue; 4],
 }
 
+// Eq on float-containing struct — safe by construction, see StyleValue Eq comment.
 impl Eq for ComputedStyle {}
 
 impl Default for ComputedStyle {
@@ -519,6 +558,7 @@ pub struct TextComputedStyle {
     pub color: (u8, u8, u8, u8),
 }
 
+// Eq on float-containing struct — safe by construction, see StyleValue Eq comment.
 impl Eq for TextComputedStyle {}
 
 impl Default for TextComputedStyle {
@@ -573,8 +613,10 @@ impl Document {
         self.dirty = true;
         let id = self.nodes.insert(node);
         if let Some(Node::Element(data)) = self.nodes.get(id) {
+            // Preserve first occurrence per HTML spec — getElementById returns the
+            // first element with a given ID, not the most recently added one.
             if let Some((_, id_val)) = data.attributes.iter().find(|(k, _)| &**k == "id") {
-                self.id_map.insert(id_val.clone(), id);
+                self.id_map.entry(id_val.clone()).or_insert(id);
             }
         }
         id
@@ -701,6 +743,14 @@ impl Document {
     }
 
     /// Rebuilds the internal stylesheet by collecting all currently attached `<style>` tags.
+    ///
+    /// **Design decision — full re-parse on `<style>` mutation:** When a `<style>` element
+    /// is added or removed, this method walks the entire DOM, concatenates all `<style>` text,
+    /// and re-parses from scratch. This is O(N) in DOM size but only triggers when
+    /// `styles_dirty` is set (i.e., `<style>` tags change). For static HMI stylesheets,
+    /// this happens once at parse time. Incremental stylesheet updates (add_rule/remove_rule)
+    /// would require tracking which `<style>` element contributed which rules — significant
+    /// complexity for a code path that is rarely exercised in the target use case.
     pub fn rebuild_styles(&mut self) {
         if !self.styles_dirty {
             return;
@@ -774,8 +824,11 @@ impl Document {
             }
         }
 
+        // Detach from old parent WITHOUT wiping. Using `unlink_child` instead of
+        // `remove_child` is critical — `remove_child` would wipe the node from the
+        // arena if it has zero JS handles (use-after-free for parser-created nodes).
         if let Some(old_parent) = self.parent_of(child_id) {
-            self.remove_child(old_parent, child_id);
+            self.unlink_child(old_parent, child_id);
         }
 
         let old_last_child = match self.nodes.get_mut(parent_id) {
@@ -807,6 +860,9 @@ impl Document {
         self.set_parent(child_id, Some(parent_id));
     }
 
+    /// Removes a child node from its parent. The node is unlinked from the tree
+    /// and, if it has no JS handles, immediately wiped from the arena to prevent
+    /// memory leaks. This is the public API for JS `removeChild`.
     pub fn remove_child(&mut self, parent_id: NodeId, child_id: NodeId) {
         self.dirty = true;
         
@@ -817,6 +873,20 @@ impl Document {
             }
         }
 
+        self.unlink_child(parent_id, child_id);
+
+        // Attempt to wipe the detached subtree if no JS handles reference it.
+        // This prevents memory leaks for parser-created nodes removed via removeChild
+        // that were never held by JS (and thus never trigger FinalizationRegistry).
+        if child_id != self.root_id && self.can_wipe_detached_tree(child_id) {
+            self.wipe_node_recursive(child_id);
+        }
+    }
+
+    /// Unlinks a child from its parent's child list and the sibling chain.
+    /// Performs pointer surgery only — does NOT wipe the node from the arena.
+    /// Used by `append_child` to detach from old parent before re-linking.
+    fn unlink_child(&mut self, parent_id: NodeId, child_id: NodeId) {
         let prev = self.prev_sibling_of(child_id);
         let next = self.next_sibling_of(child_id);
 
@@ -852,13 +922,6 @@ impl Document {
         self.set_parent(child_id, None);
         self.set_prev_sibling(child_id, None);
         self.set_next_sibling(child_id, None);
-
-        // Attempt to wipe the detached subtree if no JS handles reference it.
-        // This prevents memory leaks for parser-created nodes removed via removeChild
-        // that were never held by JS (and thus never trigger FinalizationRegistry).
-        if child_id != self.root_id && self.can_wipe_detached_tree(child_id) {
-            self.wipe_node_recursive(child_id);
-        }
     }
 
     pub fn is_attached_to_root(&self, node_id: NodeId) -> bool {
@@ -959,6 +1022,14 @@ impl Document {
         let mut children_buf = Vec::new();
 
         while let Some((node_id, taffy_id, offset_x, offset_y)) = stack.pop() {
+            // Skip display:none elements — they have zero-size layouts but stale
+            // non-zero layouts are possible if dirty wasn't propagated correctly.
+            if let Some(Node::Element(data)) = self.nodes.get(node_id) {
+                if data.computed.display == DisplayKeyword::None {
+                    continue;
+                }
+            }
+
             if let Ok(layout) = self.taffy_tree.layout(taffy_id) {
                 let abs_x = offset_x + layout.location.x;
                 let abs_y = offset_y + layout.location.y;

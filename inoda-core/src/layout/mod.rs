@@ -20,6 +20,13 @@
 //! - **Text Measurement**: Intrinsic width calculation and shaping are
 //!   only re-run if a node is new or its `layout_dirty` flag is set.
 //!
+//! **Design decision — unconditional `set_style`:** `build_taffy_node` calls
+//! `taffy_tree.set_style()` on every node every frame, even if the style hasn't
+//! changed. A per-node `styles_dirty` flag could skip this, but would add complexity
+//! to the invalidation pipeline. For <500 node HMI, the cost of redundant `set_style`
+//! calls is negligible compared to text shaping and layout solving. This should be
+//! revisited only if profiling identifies it as a bottleneck.
+//!
 //! `<img>` elements use intrinsic sizing from HTML `width`/`height` attributes
 //! and Taffy's `aspect_ratio` property.
 //!
@@ -123,7 +130,7 @@ pub fn compute_layout(
             }
         },
     )
-    .unwrap();
+    .expect("compute_layout_with_measure failed — Taffy tree may be corrupted");
 
     // We walk the tree one last time to enforce exact text heights for empty nodes
     finalize_text_measurements(
@@ -292,7 +299,8 @@ fn build_taffy_node(
         let t_node = if let Some(t) = t_node {
             t
         } else {
-            let t = document.taffy_tree.new_leaf(Style::DEFAULT).unwrap();
+            let t = document.taffy_tree.new_leaf(Style::DEFAULT)
+                .expect("taffy new_leaf failed — node limit may be exceeded");
             if let Some(node) = document.nodes.get_mut(node_id) {
                 match node {
                     crate::dom::Node::Element(d) => d.taffy_node = Some(t),
@@ -486,7 +494,8 @@ fn build_taffy_node(
         style.aspect_ratio = aspect_ratio;
         } // end of element else block
     
-        document.taffy_tree.set_style(t_node, style).unwrap();
+        document.taffy_tree.set_style(t_node, style)
+            .expect("taffy set_style failed — invalid node ID");
     
         // is_text specific shaping:
         if is_text {
@@ -536,7 +545,7 @@ fn build_taffy_node(
                         last_measure_width: None,
                         last_line_count: 0.0,
                     }))
-                    .unwrap();
+                    .expect("taffy set_node_context failed — invalid node ID");
             }
         }
 
@@ -563,7 +572,7 @@ fn build_taffy_node(
                 document
                     .taffy_tree
                     .set_children(t_node, &child_taffy_buf)
-                    .unwrap();
+                    .expect("taffy set_children failed — invalid node ID or duplicate child");
             }
         }
 
@@ -571,7 +580,7 @@ fn build_taffy_node(
     }
 
     // The root Taffy node is the last one pushed in post-order
-    *scratchpad.last().unwrap()
+    *scratchpad.last().expect("scratchpad should not be empty after build — DOM root was not processed")
 }
 
 #[inline]

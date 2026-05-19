@@ -45,10 +45,11 @@ Document {
     nodes: Arena<Node>,              // generational_arena::Arena, indexed by NodeId
     root_id: NodeId,
     stylesheet: StyleSheet,          // persistent, updated when <style> tags are parsed
-    id_map: HashMap<String, NodeId>, // O(1) getElementById lookup
+    id_map: HashMap<String, NodeId>, // O(1) getElementById lookup; first occurrence wins on duplicates
     dead_nodes: Vec<NodeId>,         // iterative deletion queue for remove_node
     dirty: bool,                     // set true by JS DOM mutations, cleared by host after re-render
     styles_dirty: bool,              // set true when <style> tags change, triggers rebuild
+    taffy_tree: TaffyTree<TextMeasureContext>, // parallel layout tree, synced from arena DOM
     root_font_size: f32,             // configurable rem baseline, defaults to 16.0
 }
 
@@ -109,13 +110,23 @@ ComputedStyle {
     flex_wrap: FlexWrapKeyword, // local enum: Wrap, WrapReverse, NoWrap
     width: StyleValue,
     height: StyleValue,
-    margin: [StyleValue; 4], // top, right, bottom, left (Inline for cache locality)
+    min_width: StyleValue,
+    max_width: StyleValue,
+    min_height: StyleValue,
+    max_height: StyleValue,
+    margin: [StyleValue; 4], // top, right, bottom, left (inline for cache locality)
     padding: [StyleValue; 4],
     border_width: [StyleValue; 4],
+    row_gap: StyleValue,
+    column_gap: StyleValue,
     bg_color: Option<(u8, u8, u8, u8)>,
     border_color: Option<(u8, u8, u8, u8)>,
     font_size: f32, // absolute pixels, resolved during cascade
     color: (u8, u8, u8, u8),
+    flex_grow: f32,
+    flex_shrink: f32,
+    position: PositionKeyword, // local enum: Static, Relative, Absolute
+    inset: [StyleValue; 4],    // top, right, bottom, left (for positioned elements)
 }
 ```
 
@@ -150,9 +161,9 @@ Combinator    = Descendant | Child | NextSibling | SubsequentSibling
 Declaration   { name: PropertyName, value: StyleValue }
 ```
 
-`PropertyName` is a strongly-typed enum covering all CSS properties the engine recognizes (`Display`, `Width`, `MarginTop`, `Color`, `FontSize`, `AlignItems`, `JustifyContent`, `FlexWrap`, `FlexGrow`, `FlexShrink`, `RowGap`, `ColumnGap`, `MinWidth`, `MaxWidth`, `MinHeight`, `MaxHeight`, etc.). `PropertyName::from_str` returns `Option<Self>`; unknown property names return `None` and are discarded during cascade. There is no catch-all fallback variant -- previously, unrecognized names silently aliased to `LineHeight`, corrupting the style tree. Property matching during `compute_styles` is a direct integer comparison using pre-computed enum variants mapped to a fixed-size `[Option<StyleValue>; 36]` array. Layout-defining keywords resolve to local enums (`DisplayKeyword`, `FlexDirectionKeyword`, etc.) during the cascade; `build_taffy_node` converts these to Taffy types.
+`PropertyName` is a strongly-typed enum covering all CSS properties the engine recognizes (`Display`, `Width`, `MarginTop`, `Color`, `FontSize`, `AlignItems`, `JustifyContent`, `FlexWrap`, `FlexGrow`, `FlexShrink`, `RowGap`, `ColumnGap`, `MinWidth`, `MaxWidth`, `MinHeight`, `MaxHeight`, `Position`, `Top`, `Right`, `Bottom`, `Left`, etc.). `PropertyName::from_str` returns `Option<Self>`; unknown property names return `None` and are discarded during cascade. There is no catch-all fallback variant -- previously, unrecognized names silently aliased to `LineHeight`, corrupting the style tree. Property matching during `compute_styles` is a direct integer comparison using pre-computed enum variants mapped to a fixed-size `[Option<StyleValue>; 41]` array. Layout-defining keywords resolve to local enums (`DisplayKeyword`, `FlexDirectionKeyword`, etc.) during the cascade; `build_taffy_node` converts these to Taffy types.
 
-Selectors are pre-parsed into ASTs at stylesheet creation time. Specificity is computed once. Each rule is placed in a **single** hash-map bucket chosen from the subject compound: ID if present, else the **first** class simple selector in `parts`, else tag, else `universal` — not duplicated per class. During style resolution, the cascade collects slices for the element’s id, **each** class token, tag, and universal rules, then merges them via a k-way pointer walk over pre-sorted slices. Changing `add_rule` without aligning this with `compute_styles` can introduce missed matches (false negatives) for multi-class subject compounds.
+Selectors are pre-parsed into ASTs at stylesheet creation time. Specificity is computed once. Each rule is placed in a **single** hash-map bucket chosen from the subject compound: ID if present, else the **first** class simple selector in `parts`, else tag, else `universal` -- not duplicated per class. During style resolution, the cascade collects slices for the element's id, **each** class token (via `split_whitespace()`), tag, and universal rules, then merges them via a k-way pointer walk over pre-sorted slices. Because the cascade queries all class buckets for every class on the element, single-bucket indexing produces no false negatives: a rule indexed under class `btn` is found when the cascade looks up `by_class["btn"]` for any element that has `btn` in its class list, regardless of class order.
 
 `StyleSheet` is stored persistently on `Document`. When HTML parsing encounters a `<style>` tag, `css::append_stylesheet()` merges the new rules into `document.stylesheet` in-place. This replaces the previous approach of collecting raw CSS text strings for batch parsing.
 
@@ -172,7 +183,7 @@ Timers are stored in a `std::collections::BinaryHeap` ordered by `fire_at` (min-
 
 ## Cascade and inheritance
 
-`css::compute_styles()` performs an iterative stack-based traversal of the arena DOM. Instead of recalculating properties indiscriminately, it implements Incremental Subtree Invalidation by propagating an `ancestor_attr_changed` flag. It checks this flag along with `node.styles_dirty` to bypass matching checks via a `must_rematch` short-circuit on structurally clean nodes. For mutated elements it:
+`css::compute_styles()` performs an iterative stack-based traversal of the arena DOM. It skips cascade matching on unchanged subtrees by propagating an `ancestor_attr_changed` flag and checking `node.styles_dirty` to bypass matching via a `must_rematch` short-circuit on structurally clean nodes. For mutated elements it:
 
 1. Looks up matching rules from `document.stylesheet` buckets (by ID, class, tag, universal). The `lists` collection is scoped as `SmallVec<[&[IndexedRule]; 8]>` to eliminate heap allocations per element while gathering static `stylesheet` bucket slices arrays. It maps classes by directly splitting `data.classes.split_whitespace()`.
 2. Merges matched rules using a k-way specificity-ordered pointer walk.

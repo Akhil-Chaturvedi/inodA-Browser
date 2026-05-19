@@ -550,7 +550,7 @@ impl Default for ComputedStyle {
 
 /// Lightweight computed style for text nodes.  Text nodes only carry the two
 /// inheritable properties that layout and rendering actually read (`font_size`
-/// and `color`), avoiding the 36-field `ComputedStyle` overhead for every text
+/// and `color`), avoiding the full `ComputedStyle` overhead for every text
 /// node in the document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextComputedStyle {

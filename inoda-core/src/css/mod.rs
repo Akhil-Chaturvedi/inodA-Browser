@@ -716,7 +716,11 @@ fn match_compound_selector(
                 if !found { return false; }
             }
             SimpleSelector::PseudoClass(_) => {
-                // Not supported
+                // Unsupported: fail closed. A selector containing a pseudo-class cannot be
+                // proven to match, so it must not match — otherwise `a:hover` would paint
+                // every link red on a static snapshot. Superseded by the `selectors` crate
+                // (plan task 2.1), which evaluates pseudo-classes properly.
+                return false;
             }
             SimpleSelector::Universal => {}
         }
@@ -1116,6 +1120,10 @@ fn parse_rule<'i, 't>(
                         Token::Dimension { value: v, unit, .. } => {
                             value.push_str(&v.to_string());
                             value.push_str(unit.as_ref());
+                        }
+                        Token::Percentage { unit_value, .. } => {
+                            value.push_str(&(unit_value * 100.0).to_string());
+                            value.push('%');
                         }
                         Token::QuotedString(s) => value.push_str(s),
                         _ => {}

@@ -448,6 +448,44 @@ mod tests {
             panic!("Expected Element");
         }
     }
+
+    #[test]
+    fn test_pseudo_class_fails_closed() {
+        // A selector with an unsupported pseudo-class must not match: on a static
+        // snapshot :hover/:focus/:checked are false, so `a:hover` must not paint
+        // every link red.
+        let mut doc = html::parse_html("<a href='#'>x</a>");
+        let mut stylesheet = css::StyleSheet::default();
+        css::append_stylesheet("a:hover { color: red; }", &mut stylesheet);
+        css::compute_styles(&mut doc, &stylesheet);
+        let a_id = doc.first_child_of(doc.root_id).unwrap();
+        if let crate::dom::Node::Element(data) = doc.nodes.get(a_id).unwrap() {
+            assert_ne!(
+                data.computed.color,
+                (255, 0, 0, 255),
+                "a:hover must not match statically"
+            );
+        } else {
+            panic!("Expected Element");
+        }
+    }
+
+    #[test]
+    fn test_stylesheet_percentage_token() {
+        // Stylesheet rule values must accept percentage tokens; previously the rule
+        // path dropped Token::Percentage while the inline path handled it, so
+        // `width: 50%` in a stylesheet was silently discarded.
+        let mut doc = html::parse_html("<div></div>");
+        let mut stylesheet = css::StyleSheet::default();
+        css::append_stylesheet("div { width: 50%; }", &mut stylesheet);
+        css::compute_styles(&mut doc, &stylesheet);
+        let div_id = doc.first_child_of(doc.root_id).unwrap();
+        if let crate::dom::Node::Element(data) = doc.nodes.get(div_id).unwrap() {
+            assert_eq!(data.computed.width, crate::dom::StyleValue::Percent(50.0));
+        } else {
+            panic!("Expected Element");
+        }
+    }
     
     #[test]
     fn test_get_attribute_class_style() {

@@ -6,13 +6,14 @@
 //! will diverge from full browsers where the specification's tree builder would
 //! apply foster parenting, implied elements, adoption agency steps, etc.
 //!
-//! **Design decision — non-compliant parser:** Full WHATWG tree construction
-//! (implied end tags, adoption agency, `<li>`/`<p>` scoping) would add thousands
-//! of lines of spec-mandated edge case handling. For the embedded HMI target where
-//! HTML is host-generated (not arbitrary web content), the simplified parser is
-//! correct for well-structured input. If rendering arbitrary web content becomes a
-//! requirement, replace this module with a proper tree builder (e.g., `lol_html` or
-//! a custom implementation on top of `html5gum` tokens).
+//! **Known limitation — non-compliant parser:** The product is a browser that loads
+//! arbitrary untrusted pages, so this simplified tree construction is a temporary
+//! state on the implementation path, not a design goal. It handles well-formed
+//! documents and common implicit-close cases, but diverges from browsers on
+//! malformed input: no foster parenting, no adoption agency, no `<li>`/`<p>`
+//! scoping, no implied `<head>`/`<tbody>` elements. It is replaced by a WHATWG
+//! tree builder — html5ever driven through `TreeSink` over the arena `Document` —
+//! in implementation-plan task 1.1.
 //!
 //! Uses `html5gum` to stream tokens into the `generational_arena`-backed
 //! `Document` in a single pass. Implicit tag auto-closing walks up the
@@ -35,6 +36,7 @@ pub fn parse_html(html: &str) -> Document {
     let mut doc = Document::default();
     let mut current_parent = doc.root_id;
     let mut inside_raw_tag: Option<crate::dom::LocalName> = None;
+    let mut raw_node_id: Option<crate::dom::NodeId> = None;
     let mut current_style_text = String::new();
 
     for token in Tokenizer::new(html).infallible() {
@@ -99,6 +101,10 @@ pub fn parse_html(html: &str) -> Document {
 
                 doc.append_child(current_parent, node_id);
 
+                if inside_raw_tag.is_some() {
+                    raw_node_id = Some(node_id);
+                }
+
                 let is_void = matches!(
                     &*tag_name,
                     "area"
@@ -127,6 +133,14 @@ pub fn parse_html(html: &str) -> Document {
 
                 if let Some(ref raw) = inside_raw_tag {
                     if &**raw == &*tag_name {
+                        // Restore the insertion point to the raw element's parent.
+                        // Without this, current_parent stayed on the <style>/<script>
+                        // element and every following sibling (e.g. <link> after
+                        // <style> in <head>, or the rest of <body> after a body-level
+                        // <style>) nested inside it.
+                        if let Some(rid) = raw_node_id.take() {
+                            current_parent = doc.parent_of(rid).unwrap_or(doc.root_id);
+                        }
                         inside_raw_tag = None;
                         if &*tag_name == "style" && !current_style_text.is_empty() {
                             crate::css::append_stylesheet(&current_style_text, &mut doc.stylesheet);

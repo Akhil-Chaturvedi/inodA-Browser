@@ -486,6 +486,68 @@ mod tests {
             panic!("Expected Element");
         }
     }
+
+    #[test]
+    fn test_raw_close_restores_parent_head_style_link() {
+        // </style> must restore the insertion point: <link> after <style> in <head>
+        // is a sibling of the style element, not its child, and <body> follows <head>.
+        let doc = html::parse_html(
+            "<html><head><style>a{}</style><link rel=x></head><body><p>t</p></body></html>",
+        );
+        let html_id = doc.first_child_of(doc.root_id).unwrap();
+        let head_id = doc.first_child_of(html_id).unwrap();
+        let style_id = doc.first_child_of(head_id).unwrap();
+        let link_id = doc.next_sibling_of(style_id).unwrap();
+        assert_eq!(
+            doc.parent_of(link_id),
+            Some(head_id),
+            "link must be a sibling of style, not its child"
+        );
+        let body_id = doc.next_sibling_of(head_id).unwrap();
+        let p_id = doc.first_child_of(body_id).unwrap();
+        assert_eq!(
+            doc.parent_of(p_id),
+            Some(body_id),
+            "p must be inside body, not nested under style"
+        );
+    }
+
+    #[test]
+    fn test_raw_close_restores_parent_style_in_body() {
+        // A <style> inside <body> must not swallow the rest of the body: previously
+        // every element after it nested inside the style element until an unrelated
+        // end tag walked back up.
+        let doc = html::parse_html("<body><style>x{}</style><p>hi</p><div>d</div></body>");
+        let body_id = doc.first_child_of(doc.root_id).unwrap();
+        let style_id = doc.first_child_of(body_id).unwrap();
+        let p_id = doc.next_sibling_of(style_id).unwrap();
+        assert_eq!(
+            doc.parent_of(p_id),
+            Some(body_id),
+            "p must be a sibling of style in body"
+        );
+        let div_id = doc.next_sibling_of(p_id).unwrap();
+        assert_eq!(
+            doc.parent_of(div_id),
+            Some(body_id),
+            "div must be a sibling of p in body"
+        );
+    }
+
+    #[test]
+    fn test_raw_close_restores_parent_script() {
+        // Same insertion-point rule for <script>: content after </script> must not
+        // nest inside the script element.
+        let doc = html::parse_html("<body><script>var a=1;</script><p>y</p></body>");
+        let body_id = doc.first_child_of(doc.root_id).unwrap();
+        let script_id = doc.first_child_of(body_id).unwrap();
+        let p_id = doc.next_sibling_of(script_id).unwrap();
+        assert_eq!(
+            doc.parent_of(p_id),
+            Some(body_id),
+            "p must be a sibling of script in body"
+        );
+    }
     
     #[test]
     fn test_get_attribute_class_style() {

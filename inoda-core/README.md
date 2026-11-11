@@ -15,8 +15,8 @@ Early development. The engine can parse simple pages, apply stylesheets, lay out
 | `html5gum`           | 0.5     | Streaming HTML tokenizer                          |
 | `cssparser`          | 0.36    | Mozilla CSS tokenizer (same one Servo uses)       |
 | `cosmic-text`        | 0.12    | Font shaping and wrapped text measurement         |
-| `taffy`              | 0.9     | Flexbox and CSS Grid layout algorithm             |
-| `rquickjs`           | 0.11    | QuickJS JavaScript engine bindings                |
+| `taffy`              | 0.15    | Flexbox, Grid, and block layout solver (floats/clear and RTL supported by the solver; not yet parsed from CSS) |
+| `rquickjs`           | git-pinned | QuickJS JavaScript engine bindings (vendored engine: quickjs-ng 0.17.0) |
 | `generational-arena` | 0.2     | Generational index arena for the DOM              |
 | `string_cache`       | 0.9     | Atom string interning for HTML tag names          |
 | `phf`                | 0.11    | Compile-time HTML tag-name set for `LocalName`    |
@@ -100,9 +100,9 @@ Supported CSS properties mapped to Taffy:
 
 Non-flex elements default to `flex-direction: column` to approximate block stacking.
 
-**Containing block limitation:** `position: absolute` is relative to the direct parent, not the nearest positioned ancestor per CSS spec. This is a Taffy constraint acceptable for HMI layouts.
+**Containing block:** `position: absolute` resolves against the nearest positioned ancestor (Taffy 0.15 out-of-flow positioning pass), per the CSS spec. `position: fixed` is not parsed by the CSS layer; it would resolve against the viewport if wired.
 
-Properties not wired: `overflow`, `z-index`, `float`.
+Properties not wired: `overflow`, `z-index`, `float`, `clear`, `direction`.
 
 ### render
 
@@ -183,7 +183,7 @@ This list is not exhaustive. The engine is a working skeleton, not a production 
 - Inline formatting context is incomplete (no baseline alignment or float interaction).
 - Font loading and fallback are backend-specific and must be provided by the host.
 - `display: inline` and `inline-block` are parsed but treated identically to block.
-- Layout properties `overflow`, `z-index`, `float` are not wired to Taffy. `position: absolute` is relative to the direct parent (Taffy constraint).
+- Layout properties `overflow`, `z-index`, `float`, `clear` are not wired to Taffy (the 0.15 solver implements float/clear; the CSS layer does not parse them yet). `position: absolute` resolves against the nearest positioned ancestor.
 - No `@media`, `@import`, `@keyframes`, CSS variables, or `calc()`.
 - Selector matching supports `>` (child), space (descendant), `+` (next-sibling), `~` (subsequent-sibling) combinators and `[attr]`/`[attr=value]` attribute selectors, but not `:pseudo-class()` with arguments.
 - Event dispatching uses flat hit-testing on layout geometry; there is no DOM event bubbling or capture phase.

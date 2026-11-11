@@ -35,6 +35,14 @@
 //! element's own `font_size`. Supported display modes: flex, grid, block, none.
 //! Note: inline and inline-block are normalized to block.
 //! Box model properties mapped: margin-*, padding-*, border-*-width.
+//!
+//! Taffy (0.15) also provides float/clear inside block layout, percent-based
+//! min/max sizing, CSS containment, RTL direction, and an out-of-flow
+//! positioning pass that resolves `position: absolute` against the nearest
+//! positioned ancestor. The CSS layer does not parse float/clear/direction yet
+//! (plan tasks 2.x and 3.5/3.6 wire them in). calc() is resolved in the cascade
+//! (plan tasks 2.7/2.8); Taffy-side calc is a host-handle API
+//! (`LengthPercentage::calc` takes an opaque pointer) this engine does not use.
 
 use std::collections::HashMap;
 
@@ -80,22 +88,21 @@ pub fn compute_layout(
         height: AvailableSpace::Definite(viewport_height),
     };
 
-    // Taffy 0.9's compute_layout_with_measure takes FnMut, so we can capture
+    // Taffy's compute_layout_with_measure takes FnMut, so we can capture
     // &mut font_system and &mut buffer_cache directly — they are disjoint from
     // &mut document.taffy_tree. No UnsafeCell needed.
     document.taffy_tree.compute_layout_with_measure(
         root_taffy_node,
         available_space,
-        |_known_dimensions,
-         available_space,
+        |inputs,
          _node_id,
          context: Option<&mut crate::dom::TextMeasureContext>,
          _style| {
             let Some(ctx) = context else {
-                return taffy::geometry::Size::ZERO;
+                return taffy::LayoutOutput::from_outer_size(taffy::geometry::Size::ZERO);
             };
 
-            let width_constraint = match available_space.width {
+            let width_constraint = match inputs.available_space.width {
                 AvailableSpace::Definite(w) if w.is_finite() && w > 0.0 => w,
                 AvailableSpace::MinContent => ctx.min_intrinsic_width.max(1.0),
                 AvailableSpace::MaxContent => ctx.max_intrinsic_width.max(1.0),
@@ -109,7 +116,7 @@ pub fn compute_layout(
                         let width = ctx.max_intrinsic_width.min(width_constraint);
                         let height =
                             (ctx.last_line_count * line_height).max(line_height);
-                        return taffy::geometry::Size { width, height };
+                        return taffy::LayoutOutput::from_outer_size(taffy::geometry::Size { width, height });
                     }
                 }
 
@@ -121,12 +128,12 @@ pub fn compute_layout(
                 let width = ctx.max_intrinsic_width.min(width_constraint);
                 let height = (line_count * line_height).max(line_height);
 
-                taffy::geometry::Size { width, height }
+                taffy::LayoutOutput::from_outer_size(taffy::geometry::Size { width, height })
             } else {
                 // Fallback to minimal approximation if buffer is missing
                 let width = ctx.max_intrinsic_width.min(width_constraint);
                 let height = (ctx.font_size * 1.2).max(1.0);
-                taffy::geometry::Size { width, height }
+                taffy::LayoutOutput::from_outer_size(taffy::geometry::Size { width, height })
             }
         },
     )
@@ -344,21 +351,21 @@ fn build_taffy_node(
             crate::dom::FlexDirectionKeyword::Column => taffy::style::FlexDirection::Column,
             _ => taffy::style::FlexDirection::Row,
         };
-        style.align_items = Some(match computed.align_items {
-            crate::dom::AlignItemsKeyword::FlexEnd => taffy::style::AlignItems::FlexEnd,
-            crate::dom::AlignItemsKeyword::Center => taffy::style::AlignItems::Center,
-            crate::dom::AlignItemsKeyword::Baseline => taffy::style::AlignItems::Baseline,
-            crate::dom::AlignItemsKeyword::FlexStart => taffy::style::AlignItems::FlexStart,
-            _ => taffy::style::AlignItems::Stretch,
-        });
-        style.justify_content = Some(match computed.justify_content {
-            crate::dom::JustifyContentKeyword::FlexEnd => taffy::style::JustifyContent::FlexEnd,
-            crate::dom::JustifyContentKeyword::Center => taffy::style::JustifyContent::Center,
-            crate::dom::JustifyContentKeyword::SpaceBetween => taffy::style::JustifyContent::SpaceBetween,
-            crate::dom::JustifyContentKeyword::SpaceAround => taffy::style::JustifyContent::SpaceAround,
-            crate::dom::JustifyContentKeyword::SpaceEvenly => taffy::style::JustifyContent::SpaceEvenly,
-            _ => taffy::style::JustifyContent::FlexStart,
-        });
+        style.align_items = match computed.align_items {
+            crate::dom::AlignItemsKeyword::FlexEnd => taffy::style::AlignItems::FLEX_END,
+            crate::dom::AlignItemsKeyword::Center => taffy::style::AlignItems::CENTER,
+            crate::dom::AlignItemsKeyword::Baseline => taffy::style::AlignItems::BASELINE,
+            crate::dom::AlignItemsKeyword::FlexStart => taffy::style::AlignItems::FLEX_START,
+            _ => taffy::style::AlignItems::STRETCH,
+        };
+        style.justify_content = match computed.justify_content {
+            crate::dom::JustifyContentKeyword::FlexEnd => taffy::style::JustifyContent::FLEX_END,
+            crate::dom::JustifyContentKeyword::Center => taffy::style::JustifyContent::CENTER,
+            crate::dom::JustifyContentKeyword::SpaceBetween => taffy::style::JustifyContent::SPACE_BETWEEN,
+            crate::dom::JustifyContentKeyword::SpaceAround => taffy::style::JustifyContent::SPACE_AROUND,
+            crate::dom::JustifyContentKeyword::SpaceEvenly => taffy::style::JustifyContent::SPACE_EVENLY,
+            _ => taffy::style::JustifyContent::FLEX_START,
+        };
         style.flex_wrap = match computed.flex_wrap {
             crate::dom::FlexWrapKeyword::Wrap => taffy::style::FlexWrap::Wrap,
             crate::dom::FlexWrapKeyword::WrapReverse => taffy::style::FlexWrap::WrapReverse,
@@ -382,16 +389,16 @@ fn build_taffy_node(
             style.gap.width = dim;
         }
 
-        if let Some(dim) = parse_dimension(&computed.min_width, vw, vh, font_size, root_font_size) {
+        if let Some(dim) = parse_length_percentage_auto(&computed.min_width, vw, vh, font_size, root_font_size) {
             style.min_size.width = dim;
         }
-        if let Some(dim) = parse_dimension(&computed.max_width, vw, vh, font_size, root_font_size) {
+        if let Some(dim) = parse_length_percentage_auto(&computed.max_width, vw, vh, font_size, root_font_size) {
             style.max_size.width = dim;
         }
-        if let Some(dim) = parse_dimension(&computed.min_height, vw, vh, font_size, root_font_size) {
+        if let Some(dim) = parse_length_percentage_auto(&computed.min_height, vw, vh, font_size, root_font_size) {
             style.min_size.height = dim;
         }
-        if let Some(dim) = parse_dimension(&computed.max_height, vw, vh, font_size, root_font_size) {
+        if let Some(dim) = parse_length_percentage_auto(&computed.max_height, vw, vh, font_size, root_font_size) {
             style.max_size.height = dim;
         }
 

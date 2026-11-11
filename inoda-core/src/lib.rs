@@ -672,4 +672,170 @@ mod tests {
             parent_layout.size.width
         );
     }
+
+    #[test]
+    fn test_taffy_capability_float_layout() {
+        // Plan 3.5 integration point: Taffy 0.10+ implements float/clear inside its
+        // block layout algorithm. The engine's CSS layer does not parse `float` yet;
+        // this pins the solver capability that task will wire in.
+        //
+        // Semantics note for task 3.5: Taffy places an in-flow block sibling's border
+        // box at x=0 even beside a left float — this matches CSS 2.1 §9.5, where only
+        // the box's inline content (line boxes) must avoid the float. Avoidance of the
+        // float by *inline* content is therefore the custom inline pass's job, while
+        // `clear` clearance is handled by Taffy itself (asserted here).
+        use taffy::prelude::*;
+        use taffy::style::{Clear, Float};
+
+        let mut tree: TaffyTree = TaffyTree::new();
+        let float_box = tree
+            .new_leaf(Style {
+                display: Display::Block,
+                float: Float::Left,
+                size: Size { width: length(40.0), height: length(10.0) },
+                ..Default::default()
+            })
+            .unwrap();
+        let in_flow = tree
+            .new_leaf(Style {
+                display: Display::Block,
+                size: Size { width: length(50.0), height: length(10.0) },
+                ..Default::default()
+            })
+            .unwrap();
+        let cleared = tree
+            .new_leaf(Style {
+                display: Display::Block,
+                clear: Clear::Left,
+                size: Size { width: length(50.0), height: length(10.0) },
+                ..Default::default()
+            })
+            .unwrap();
+        let container = tree
+            .new_with_children(
+                Style {
+                    display: Display::Block,
+                    size: Size { width: length(100.0), height: auto() },
+                    ..Default::default()
+                },
+                &[float_box, in_flow, cleared],
+            )
+            .unwrap();
+
+        tree.compute_layout(
+            container,
+            Size {
+                width: AvailableSpace::Definite(100.0),
+                height: AvailableSpace::Definite(100.0),
+            },
+        )
+        .unwrap();
+
+        let float_layout = tree.layout(float_box).unwrap();
+        let in_flow_layout = tree.layout(in_flow).unwrap();
+        let cleared_layout = tree.layout(cleared).unwrap();
+
+        assert!(
+            (float_layout.location.x - 0.0).abs() < 0.01 && (float_layout.location.y - 0.0).abs() < 0.01,
+            "floated box must sit at the top-left of the container, got {:?}",
+            float_layout.location
+        );
+        assert!(
+            in_flow_layout.location.x < 0.01,
+            "in-flow block border box overlaps the float per CSS 2.1 §9.5 (inline content avoids it, not the box), got x={}",
+            in_flow_layout.location.x
+        );
+        assert!(
+            cleared_layout.location.y >= 10.0 - 0.01,
+            "cleared box must be pushed below the 10px-tall left float, got y={}",
+            cleared_layout.location.y
+        );
+    }
+
+    #[test]
+    fn test_absolute_containing_block_is_nearest_positioned_ancestor() {
+        // Taffy 0.15 resolves out-of-flow children against the nearest positioned
+        // ancestor (candidates bubble up until `is_containing_block` claims them),
+        // not the direct parent. The README previously documented direct-parent
+        // resolution as a Taffy constraint; this test pins the corrected behavior
+        // through the engine's own mapping.
+        use cosmic_text::{Buffer, FontSystem};
+        use std::collections::HashMap;
+
+        // Grandparent (positioned, 200x200) > parent (unpositioned, offset 50,50) >
+        // abs child (absolute, inset 10px). Resolving against the grandparent puts
+        // the child at (10,10); resolving against the direct parent would put it at
+        // (60,60).
+        let html = r#"<div style="position: relative; width: 200px; height: 200px;">
+            <div style="margin: 50px; width: 50px; height: 50px;">
+                <div id="abs" style="position: absolute; top: 10px; left: 10px; width: 10px; height: 10px;"></div>
+            </div>
+        </div>"#;
+        let mut doc = crate::html::parse_html(html);
+        let stylesheet = crate::css::StyleSheet::default();
+        crate::css::compute_styles(&mut doc, &stylesheet);
+
+        let mut font_system = FontSystem::new();
+        let mut buffer_cache: HashMap<crate::dom::NodeId, Buffer> = HashMap::new();
+        crate::layout::compute_layout(&mut doc, 800.0, 600.0, &mut font_system, &mut buffer_cache);
+
+        let abs_dom_id = *doc.id_map.get("abs").expect("abs child not found");
+        let abs_taffy_id = match doc.nodes.get(abs_dom_id) {
+            Some(crate::dom::Node::Element(d)) => d.taffy_node.expect("abs has no taffy node"),
+            _ => panic!("abs is not an element"),
+        };
+        let layout = doc.taffy_tree.layout(abs_taffy_id).unwrap();
+        assert!(
+            (layout.location.x - 10.0).abs() < 0.01 && (layout.location.y - 10.0).abs() < 0.01,
+            "absolute child must resolve against the nearest positioned ancestor (expected ~10,10), got {:?}",
+            layout.location
+        );
+    }
+
+    #[test]
+    fn test_taffy_capability_percent_max_size() {
+        // Plan 2.x integration point: Taffy 0.15 models min/max sizing as
+        // LengthPercentageAuto, so percentage min/max constraints are expressible
+        // where 0.9's Dimension could not carry an automatic minimum. This is the
+        // sizing path that calc() resolution (tasks 2.7/2.8) will feed resolved
+        // values into — Taffy-side calc is a Stylo-oriented host-handle API
+        // (LengthPercentage::calc takes an opaque pointer) that this engine does
+        // not plan to use.
+        use taffy::prelude::*;
+
+        let mut tree: TaffyTree = TaffyTree::new();
+        let child = tree
+            .new_leaf(Style {
+                display: Display::Block,
+                max_size: Size { width: percent(0.5), height: auto() },
+                ..Default::default()
+            })
+            .unwrap();
+        let container = tree
+            .new_with_children(
+                Style {
+                    display: Display::Block,
+                    size: Size { width: length(200.0), height: auto() },
+                    ..Default::default()
+                },
+                &[child],
+            )
+            .unwrap();
+
+        tree.compute_layout(
+            container,
+            Size {
+                width: AvailableSpace::Definite(200.0),
+                height: AvailableSpace::Definite(100.0),
+            },
+        )
+        .unwrap();
+
+        let child_layout = tree.layout(child).unwrap();
+        assert!(
+            (child_layout.size.width - 100.0).abs() < 0.01,
+            "block child must clamp to max-width: 50% of the 200px container, got {}",
+            child_layout.size.width
+        );
+    }
 }

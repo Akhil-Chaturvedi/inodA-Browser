@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 minifb = "0.29"
+tiny-skia = { version = "0.12", features = ["png-format"] }
+cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash"] }
+inoda-core = { path = "../inoda-core" }

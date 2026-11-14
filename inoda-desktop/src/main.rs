@@ -182,10 +182,21 @@ fn draw_offline(buf: &mut [u32]) {
     draw_centered_text(buf, 160, "NO PAGE LOADED", COL_MUTED);
 }
 
+mod backend;
+
 fn main() {
     // Argument scaffold: `inoda-desktop <file>` arrives with task 0.6,
-    // `--screenshot <png>` with 0.10. The skeleton takes no arguments.
+    // `--screenshot <png>` with 0.10.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "--render-test" {
+        // Task 0.5 exit artifact: rect + glyph -> PNG.
+        if let Err(e) = backend::run_render_test(&args[1]) {
+            eprintln!("render test failed: {e}");
+            std::process::exit(1);
+        }
+        println!("wrote {}", args[1]);
+        return;
+    }
     if !args.is_empty() {
         eprintln!("inoda-desktop: page loading is not implemented yet (plan task 0.6)");
         std::process::exit(2);

@@ -27,7 +27,7 @@ See [inoda-core/ARCHITECTURE.md](inoda-core/ARCHITECTURE.md) for data flow, data
 
 ### inoda-desktop
 
-The desktop test shell. Currently the Phase-0 skeleton: a minifb window at 240x320 logical pixels rendered at 2x scale, with shell-level loading and offline states drawn by an embedded bitmap font. It does not load pages yet; engine wiring is implementation-plan task 0.6 and page rendering is task 0.5. Esc closes the window.
+The desktop test shell. Currently the Phase-0 skeleton: a minifb window at 240x320 logical pixels rendered at 2x scale, with shell-level loading and offline states drawn by an embedded bitmap font. Page rendering goes through a tiny-skia CPU `RendererBackend` (`inoda-desktop --render-test out.png` writes a rect+glyph proof PNG); the window does not load pages yet — engine wiring is implementation-plan task 0.6. Esc closes the window.
 
 ## Current state
 

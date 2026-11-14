@@ -1,0 +1,226 @@
+# tools/fetch-fixture.ps1 - offline fixture acquisition (the `wget -p -k` fallback).
+#
+# The canonical acquisition method is the SingleFile browser extension (one
+# self-contained HTML file, subresources inlined as data URIs). Where a
+# browser-capture is not available, this script produces a directory fixture
+# instead: index.html plus an assets/ folder, with references rewritten to
+# relative paths so the page loads offline.
+#
+# Usage:
+#   powershell -File tools\fetch-fixture.ps1 -Url <url> -Cohort a -Name A-1-wikipedia-mobile
+#
+# Output:
+#   fixtures/<cohort>/<name>/index.html
+#   fixtures/<cohort>/<name>/assets/<sanitized-name>
+#   fixtures/<cohort>/<name>/provenance.json
+#
+# Notes:
+# - Subresource fetching is one level deep: page -> CSS/JS/images, plus
+#   url(...) / @import references inside captured CSS. Nested CSS is followed
+#   one more level. Lazy-loaded images (srcset candidates, loading=lazy) are
+#   captured from the initial HTML only; the corpus is a saved snapshot, not a
+#   live crawl (see docs/fixtures.md for the refresh rule).
+# - Query strings are folded into a content-hashed filename to keep paths flat
+#   and collision-free (MediaWiki load.php?... URLs).
+# - Scripts are captured only as plain <script src> references. Bundlers that
+#   build DOM at runtime will not be reproduced by this snapshot; fixtures that
+#   need faithful JS behavior should be captured with SingleFile instead and
+#   noted in provenance.json ("method": "singlefile").
+param(
+    [Parameter(Mandatory = $true)][string]$Url,
+    [Parameter(Mandatory = $true)][string]$Name,
+    [ValidateSet("a", "b", "c", "malformed")][string]$Cohort = "a"
+)
+
+$ErrorActionPreference = "Stop"
+
+$UA = "Mozilla/5.0 (Linux; armv7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/77.0.3865.120 Mobile Safari/537.36"
+$OutDir = Join-Path (Join-Path (Join-Path $PSScriptRoot "..") "fixtures") "$Cohort\$Name"
+$AssetsDir = Join-Path $OutDir "assets"
+
+if (Test-Path $OutDir) {
+    Write-Error "Output directory already exists: $OutDir (delete it or pick another name)"
+}
+
+New-Item -ItemType Directory -Path $AssetsDir -Force | Out-Null
+
+function Get-UrlToMemory([string]$u) {
+    # 3 attempts: transient connection resets are common on mobile-grade networks
+    # and would otherwise abort an entire capture.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $tmp = New-TemporaryFile
+        & curl.exe -sSL -A $UA --compressed -o $tmp.FullName $u 2>$null
+        $code = $LASTEXITCODE
+        if ($code -eq 0) {
+            $bytes = [System.IO.File]::ReadAllBytes($tmp.FullName)
+            Remove-Item $tmp.FullName -ErrorAction SilentlyContinue
+            return $bytes
+        }
+        Remove-Item $tmp.FullName -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds (300 * $attempt)
+    }
+    return $null
+}
+
+function Get-SanitizedAssetName([string]$u, [string]$ext) {
+    # Flat, collision-free name: sanitized basename + short content-independent
+    # hash of the full URL (query strings make basenames collide).
+    $base = ([uri]$u).AbsolutePath.Split("/")[-1]
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = "index" }
+    $base = ($base -replace '[^A-Za-z0-9._-]', '_')
+    if ($base.Length -gt 60) { $base = $base.Substring(0, 60) }
+    $hash = ([System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($u.ToLower())))
+    $short = (($hash[0..5] | ForEach-Object { $_.ToString("x2") }) -join "")
+    $hasExt = $base -match '\.[A-Za-z0-9]{2,5}$'
+    if (-not $hasExt -and $ext) { $base = "$base.$ext" }
+    return "${base}.${short}"
+}
+
+$provenanceFiles = New-Object System.Collections.Generic.List[object]
+$cssQueue = New-Object System.Collections.Generic.List[object]  # {url, localPath}
+
+function Save-Subresource([string]$u, [string]$ext) {
+    # Returns the relative reference to use inside HTML/CSS, or $null on failure.
+    if (-not $u -or $u.StartsWith("data:")) { return $null }
+    $u = $u.Trim()
+    $bytes = Get-UrlToMemory $u
+    if (-not $bytes -or $bytes.Length -eq 0) {
+        Write-Warning "FAILED to fetch: $u"
+        return $null
+    }
+    $assetName = Get-SanitizedAssetName $u $ext
+    $assetPath = Join-Path $AssetsDir $assetName
+    [System.IO.File]::WriteAllBytes($assetPath, $bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+    $shaHex = (($sha | ForEach-Object { $_.ToString("x2") }) -join "")
+    $script:provenanceFiles.Add(@{ url = $u; file = "assets/$assetName"; sha256 = $shaHex })
+    if ($ext -eq "css") {
+        $script:cssQueue.Add(@{ url = $u; localPath = $assetPath })
+    }
+    return "assets/$assetName"
+}
+
+# --- 1. Fetch the page ---
+Write-Host "Fetching page: $Url"
+$pageBytes = Get-UrlToMemory $Url
+if (-not $pageBytes) { Write-Error "Could not fetch $Url" }
+[System.IO.File]::WriteAllBytes((Join-Path $OutDir "index.html"), $pageBytes)
+$html = [Text.Encoding]::UTF8.GetString($pageBytes)
+$sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($pageBytes)
+$pageSha = (($sha | ForEach-Object { $_.ToString("x2") }) -join "")
+
+# Decode HTML entities that survived attribute extraction (&amp; in particular:
+# MediaWiki load.php URLs would otherwise request a literal "&amp;" parameter).
+function ConvertFrom-HtmlEntity([string]$s) {
+    return $s.Replace("&amp;", "&").Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", '"').Replace("&#39;", "'")
+}
+
+# Resolve a possibly-relative reference against the page URL.
+function Resolve-Ref([string]$ref, [string]$baseUrl) {
+    if (-not $ref) { return $null }
+    $ref = (ConvertFrom-HtmlEntity $ref).Trim()
+    if ($ref.StartsWith("data:") -or $ref.StartsWith("#") -or $ref -match '^(javascript|mailto|tel):') { return $null }
+    try {
+        $b = [uri]$baseUrl
+        $r = [System.Uri]::new($b, $ref)
+        return $r.AbsoluteUri
+    } catch { return $null }
+}
+
+# --- 2. Extract + fetch stylesheet links ---
+$linkMatches = [regex]::Matches($html, '<link\b[^>]*>')
+foreach ($m in $linkMatches) {
+    $tag = $m.Value
+    if ($tag -notmatch 'rel\s*=\s*["'']?stylesheet') { continue }
+    $href = [regex]::Match($tag, 'href\s*=\s*["'']([^"'']+)["'']').Groups[1].Value
+    $abs = Resolve-Ref $href $Url
+    if ($abs) {
+        $local = Save-Subresource $abs "css"
+        if ($local) {
+            $html = $html.Replace($tag, $tag.Replace($href, $local))
+        }
+    }
+}
+
+# --- 3. Extract + fetch scripts (plain src only) ---
+$scriptMatches = [regex]::Matches($html, '<script\b[^>]*\bsrc\s*=\s*["'']([^"'']+)["''][^>]*>')
+foreach ($m in $scriptMatches) {
+    $src = $m.Groups[1].Value
+    $abs = Resolve-Ref $src $Url
+    if ($abs) {
+        $local = Save-Subresource $abs "js"
+        if ($local) {
+            $html = $html.Replace($src, $local)
+        }
+    }
+}
+
+# --- 4. Images: src, plus the first candidate of each srcset entry ---
+$imgSrcMatches = [regex]::Matches($html, '(<img\b[^>]*\b(?:src|srcset)\s*=\s*["''])([^"'']+)(")') 
+$seen = @{}
+foreach ($m in $imgSrcMatches) {
+    $raw = $m.Groups[2].Value
+    $candidates = @()
+    if ($raw -match ',') {
+        # srcset: "url 1x, url2 2x, ..." - take every candidate URL
+        foreach ($part in $raw -split ',') {
+            $cand = ($part.Trim() -split '\s+')[0]
+            if ($cand) { $candidates += $cand }
+        }
+    } else {
+        $candidates += $raw
+    }
+    $newRaw = $raw
+    foreach ($cand in $candidates) {
+        $abs = Resolve-Ref $cand $Url
+        if (-not $abs -or $seen[$abs]) { continue }
+        $seen[$abs] = $true
+        $ext = "img"
+        if ($abs -match '\.(png|jpe?g|gif|webp|svg|avif)') { $ext = $Matches[1] -replace 'jpeg', 'jpg' }
+        $local = Save-Subresource $abs $ext
+        if ($local) { $newRaw = $newRaw.Replace($cand, $local) }
+    }
+    if ($newRaw -ne $raw) { $html = $html.Replace($raw, $newRaw) }
+}
+
+# --- 5. Follow CSS: rewrite url(...)/@import inside captured CSS, one extra level ---
+$level = 0
+while ($script:cssQueue.Count -gt 0 -and $level -lt 2) {
+    $level++
+    $batch = $script:cssQueue.ToArray()
+    $script:cssQueue.Clear()
+    foreach ($item in $batch) {
+        $cssText = [System.IO.File]::ReadAllText($item.localPath)
+        $refMatches = [regex]::Matches($cssText, 'url\(\s*[''"]?([^''")]+)[''"]?\s*\)|@import\s+(?:url\(\s*[''"]?([^''")]+)[''"]?\s*\)|[''"]([^''"]+)[''"])')
+        foreach ($m in $refMatches) {
+            $ref = $m.Groups[1].Value; if (-not $ref) { $ref = $m.Groups[2].Value }
+            if (-not $ref) { $ref = $m.Groups[3].Value }
+            $abs = Resolve-Ref $ref $item.url
+            if (-not $abs -or $seen[$abs]) { continue }
+            $seen[$abs] = $true
+            $ext = "css"
+            if ($abs -match '\.(png|jpe?g|gif|webp|svg|avif|woff2?|ttf|otf)') { $ext = $Matches[1] -replace 'jpeg', 'jpg' }
+            $local = Save-Subresource $abs $ext
+            if ($local) { $cssText = $cssText.Replace($ref, "../$local") }
+        }
+        [System.IO.File]::WriteAllText($item.localPath, $cssText)
+    }
+}
+
+# --- 6. Write rewritten HTML + provenance ---
+[System.IO.File]::WriteAllText((Join-Path $OutDir "index.html"), $html, (New-Object System.Text.UTF8Encoding($false)))
+
+$provenance = [ordered]@{
+    url          = $Url
+    captured     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    method       = "fetch-fixture.ps1 (wget -p -k equivalent)"
+    cohort       = $Cohort
+    index_sha256 = $pageSha
+    files        = $provenanceFiles
+} | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText((Join-Path $OutDir "provenance.json"), $provenance, (New-Object System.Text.UTF8Encoding($false)))
+
+Write-Host ""
+Write-Host "Fixture written to $OutDir"
+Write-Host "  subresources: $($provenanceFiles.Count)"
+Write-Host "  index.html sha256: $($pageSha.Substring(0,16))..."

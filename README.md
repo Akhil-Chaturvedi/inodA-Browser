@@ -7,6 +7,7 @@ An experimental web browser engine for resource-constrained embedded systems. Th
 ```
 inodA-Browser/
   inoda-core/      -- the browser engine library (Rust crate)
+  inoda-desktop/   -- the desktop test shell (Rust binary)
   .gitignore
 ```
 
@@ -23,6 +24,10 @@ The engine library. It handles:
 See [inoda-core/README.md](inoda-core/README.md) for module details, API surface, build instructions, and the full limitations list.
 
 See [inoda-core/ARCHITECTURE.md](inoda-core/ARCHITECTURE.md) for data flow, data structures, and design decisions.
+
+### inoda-desktop
+
+The desktop test shell. Currently the Phase-0 skeleton: a minifb window at 240x320 logical pixels rendered at 2x scale, with shell-level loading and offline states drawn by an embedded bitmap font. It does not load pages yet; engine wiring is implementation-plan task 0.6 and page rendering is task 0.5. Esc closes the window.
 
 ## Current state
 
@@ -55,6 +60,14 @@ Optional Criterion benchmarks (writes HTML reports under `target/criterion/`):
 ```
 cargo bench
 cargo bench --bench cascade
+```
+
+The desktop shell builds separately:
+
+```
+cd inoda-desktop
+cargo build
+cargo run
 ```
 
 ## License

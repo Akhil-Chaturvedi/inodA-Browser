@@ -1,0 +1,233 @@
+//! inoda-desktop: the desktop test shell for the inodA engine.
+//!
+//! Phase-0 skeleton (implementation-plan task 0.4): a minifb window at
+//! 240x320 logical pixels rendered at 2x scale, showing shell-level UI only —
+//! a loading indicator and an offline/error page. The shell starts in the
+//! loading state and falls back to the offline page after roughly two seconds,
+//! because no page source exists yet (page loading is task 0.6; the tiny-skia
+//! RendererBackend is task 0.5).
+//!
+//! Shell chrome is drawn with an embedded 5x7 bitmap font, deliberately not
+//! the engine's cosmic-text stack: the loading and error states must render
+//! even when the engine has no page, no fonts provisioned (task 0.18), and
+//! nothing laid out. Page content rendering replaces this pipeline in 0.5/0.6.
+
+use minifb::{Key, Window, WindowOptions};
+
+const LOGICAL_W: usize = 240;
+const LOGICAL_H: usize = 320;
+const SCALE: usize = 2;
+const WIN_W: usize = LOGICAL_W * SCALE;
+const WIN_H: usize = LOGICAL_H * SCALE;
+const FPS_TARGET: usize = 60;
+const LOADING_FRAMES: usize = 120;
+
+const COL_BG: u32 = 0xFF14171A;
+const COL_BAR: u32 = 0xFF1E2226;
+const COL_FG: u32 = 0xFFE6E6E6;
+const COL_MUTED: u32 = 0xFF8A8F98;
+const COL_ACCENT: u32 = 0xFF3D7EDB;
+
+enum ShellState {
+    Loading { frames: usize },
+    Offline,
+}
+
+/// 5x7 column-major bitmap font for ASCII 0x20..=0x5F (classic public-domain
+/// table). Each byte is one column; bit 0 is the top row. Lowercase input is
+/// uppercased; anything outside the range renders as space.
+const FONT5X7: [[u8; 5]; 64] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00], // 0x20 space
+    [0x00, 0x00, 0x5F, 0x00, 0x00], // 0x21 !
+    [0x00, 0x07, 0x00, 0x07, 0x00], // 0x22 "
+    [0x14, 0x7F, 0x14, 0x7F, 0x14], // 0x23 #
+    [0x24, 0x2A, 0x7F, 0x2A, 0x12], // 0x24 $
+    [0x23, 0x13, 0x08, 0x64, 0x62], // 0x25 %
+    [0x36, 0x49, 0x55, 0x22, 0x50], // 0x26 &
+    [0x00, 0x05, 0x03, 0x00, 0x00], // 0x27 '
+    [0x00, 0x1C, 0x22, 0x41, 0x00], // 0x28 (
+    [0x00, 0x41, 0x22, 0x1C, 0x00], // 0x29 )
+    [0x14, 0x08, 0x3E, 0x08, 0x14], // 0x2A *
+    [0x08, 0x08, 0x3E, 0x08, 0x08], // 0x2B +
+    [0x00, 0x50, 0x30, 0x00, 0x00], // 0x2C ,
+    [0x08, 0x08, 0x08, 0x08, 0x08], // 0x2D -
+    [0x00, 0x60, 0x60, 0x00, 0x00], // 0x2E .
+    [0x20, 0x10, 0x08, 0x04, 0x02], // 0x2F /
+    [0x3E, 0x51, 0x49, 0x45, 0x3E], // 0x30 0
+    [0x00, 0x42, 0x7F, 0x40, 0x00], // 0x31 1
+    [0x42, 0x61, 0x51, 0x49, 0x46], // 0x32 2
+    [0x21, 0x41, 0x45, 0x4B, 0x31], // 0x33 3
+    [0x18, 0x14, 0x12, 0x7F, 0x10], // 0x34 4
+    [0x27, 0x45, 0x45, 0x45, 0x39], // 0x35 5
+    [0x3C, 0x4A, 0x49, 0x49, 0x30], // 0x36 6
+    [0x01, 0x71, 0x09, 0x05, 0x03], // 0x37 7
+    [0x36, 0x49, 0x49, 0x49, 0x36], // 0x38 8
+    [0x06, 0x49, 0x49, 0x29, 0x1E], // 0x39 9
+    [0x00, 0x36, 0x36, 0x00, 0x00], // 0x3A :
+    [0x00, 0x56, 0x36, 0x00, 0x00], // 0x3B ;
+    [0x08, 0x14, 0x22, 0x41, 0x00], // 0x3C <
+    [0x14, 0x14, 0x14, 0x14, 0x14], // 0x3D =
+    [0x00, 0x41, 0x22, 0x14, 0x08], // 0x3E >
+    [0x02, 0x01, 0x51, 0x09, 0x06], // 0x3F ?
+    [0x32, 0x49, 0x79, 0x41, 0x3E], // 0x40 @
+    [0x7E, 0x11, 0x11, 0x11, 0x7E], // 0x41 A
+    [0x7F, 0x49, 0x49, 0x49, 0x36], // 0x42 B
+    [0x3E, 0x41, 0x41, 0x41, 0x22], // 0x43 C
+    [0x7F, 0x41, 0x41, 0x22, 0x1C], // 0x44 D
+    [0x7F, 0x49, 0x49, 0x49, 0x41], // 0x45 E
+    [0x7F, 0x09, 0x09, 0x09, 0x01], // 0x46 F
+    [0x3E, 0x41, 0x49, 0x49, 0x7A], // 0x47 G
+    [0x7F, 0x08, 0x08, 0x08, 0x7F], // 0x48 H
+    [0x00, 0x41, 0x7F, 0x41, 0x00], // 0x49 I
+    [0x20, 0x40, 0x41, 0x3F, 0x01], // 0x4A J
+    [0x7F, 0x08, 0x14, 0x22, 0x41], // 0x4B K
+    [0x7F, 0x40, 0x40, 0x40, 0x40], // 0x4C L
+    [0x7F, 0x02, 0x0C, 0x02, 0x7F], // 0x4D M
+    [0x7F, 0x04, 0x08, 0x10, 0x7F], // 0x4E N
+    [0x3E, 0x41, 0x41, 0x41, 0x3E], // 0x4F O
+    [0x7F, 0x09, 0x09, 0x09, 0x06], // 0x50 P
+    [0x3E, 0x41, 0x51, 0x21, 0x5E], // 0x51 Q
+    [0x7F, 0x09, 0x19, 0x29, 0x46], // 0x52 R
+    [0x46, 0x49, 0x49, 0x49, 0x31], // 0x53 S
+    [0x01, 0x01, 0x7F, 0x01, 0x01], // 0x54 T
+    [0x3F, 0x40, 0x40, 0x40, 0x3F], // 0x55 U
+    [0x1F, 0x20, 0x40, 0x20, 0x1F], // 0x56 V
+    [0x3F, 0x40, 0x38, 0x40, 0x3F], // 0x57 W
+    [0x63, 0x14, 0x08, 0x14, 0x63], // 0x58 X
+    [0x07, 0x08, 0x70, 0x08, 0x07], // 0x59 Y
+    [0x61, 0x51, 0x49, 0x45, 0x43], // 0x5A Z
+    [0x00, 0x7F, 0x41, 0x41, 0x00], // 0x5B [
+    [0x02, 0x04, 0x08, 0x10, 0x20], // 0x5C backslash
+    [0x00, 0x41, 0x41, 0x7F, 0x00], // 0x5D ]
+    [0x04, 0x02, 0x01, 0x02, 0x04], // 0x5E ^
+    [0x40, 0x40, 0x40, 0x40, 0x40], // 0x5F _
+];
+
+fn fill_rect(buf: &mut [u32], x: i32, y: i32, w: i32, h: i32, color: u32) {
+    for yy in y.max(0)..(y + h).min(LOGICAL_H as i32) {
+        for xx in x.max(0)..(x + w).min(LOGICAL_W as i32) {
+            buf[yy as usize * LOGICAL_W + xx as usize] = color;
+        }
+    }
+}
+
+fn draw_text(buf: &mut [u32], x: i32, y: i32, text: &str, color: u32) {
+    let mut cx = x;
+    for ch in text.chars() {
+        let upper = ch.to_ascii_uppercase();
+        let idx = (upper as usize).wrapping_sub(0x20);
+        if idx < 64 {
+            for (col, bits) in FONT5X7[idx].iter().enumerate() {
+                for row in 0..7 {
+                    if bits & (1 << row) != 0 {
+                        let px = cx + col as i32;
+                        let py = y + row as i32;
+                        if px >= 0 && px < LOGICAL_W as i32 && py >= 0 && py < LOGICAL_H as i32 {
+                            buf[py as usize * LOGICAL_W + px as usize] = color;
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+fn text_width(text: &str) -> i32 {
+    text.chars().count() as i32 * 6 - 1
+}
+
+fn draw_centered_text(buf: &mut [u32], y: i32, text: &str, color: u32) {
+    draw_text(buf, (LOGICAL_W as i32 - text_width(text)) / 2, y, text, color);
+}
+
+/// Top chrome bar: shell identity now, URL bar in later tasks.
+fn draw_top_bar(buf: &mut [u32]) {
+    fill_rect(buf, 0, 0, LOGICAL_W as i32, 14, COL_BAR);
+    draw_text(buf, 4, 4, "INODA", COL_MUTED);
+}
+
+fn draw_loading(buf: &mut [u32], frames: usize) {
+    draw_top_bar(buf);
+    draw_centered_text(buf, 148, "LOADING", COL_FG);
+
+    // Marquee bar: 120px track, 30px segment sweeping left-to-right.
+    const TRACK_X: i32 = 60;
+    const TRACK_Y: i32 = 170;
+    const TRACK_W: i32 = 120;
+    const SEG_W: i32 = 30;
+    fill_rect(buf, TRACK_X, TRACK_Y, TRACK_W, 4, COL_BAR);
+    let travel = TRACK_W - SEG_W;
+    let pos = (frames % 60) as i32 * travel / 59;
+    fill_rect(buf, TRACK_X + pos, TRACK_Y, SEG_W, 4, COL_ACCENT);
+}
+
+fn draw_offline(buf: &mut [u32]) {
+    draw_top_bar(buf);
+
+    // Error page: bordered box, headline, one muted detail line. Real
+    // diagnostic content (error text, retry affordance) arrives with the
+    // navigation work in plan task 1.14.
+    const BOX_X: i32 = 50;
+    const BOX_Y: i32 = 120;
+    const BOX_W: i32 = 140;
+    const BOX_H: i32 = 80;
+    fill_rect(buf, BOX_X, BOX_Y, BOX_W, BOX_H, COL_BAR);
+    fill_rect(buf, BOX_X, BOX_Y, BOX_W, 1, COL_MUTED);
+    fill_rect(buf, BOX_X, BOX_Y + BOX_H - 1, BOX_W, 1, COL_MUTED);
+    fill_rect(buf, BOX_X, BOX_Y, 1, BOX_H, COL_MUTED);
+    fill_rect(buf, BOX_X + BOX_W - 1, BOX_Y, 1, BOX_H, COL_MUTED);
+
+    draw_centered_text(buf, 140, "OFFLINE", COL_FG);
+    draw_centered_text(buf, 160, "NO PAGE LOADED", COL_MUTED);
+}
+
+fn main() {
+    // Argument scaffold: `inoda-desktop <file>` arrives with task 0.6,
+    // `--screenshot <png>` with 0.10. The skeleton takes no arguments.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        eprintln!("inoda-desktop: page loading is not implemented yet (plan task 0.6)");
+        std::process::exit(2);
+    }
+
+    let mut window = Window::new("inoda", WIN_W, WIN_H, WindowOptions::default())
+        .expect("failed to open window");
+    window.set_target_fps(FPS_TARGET);
+
+    let mut buf = vec![0u32; WIN_W * WIN_H];
+    let mut logical = vec![0u32; LOGICAL_W * LOGICAL_H];
+    let mut state = ShellState::Loading { frames: 0 };
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        logical.fill(COL_BG);
+        match &mut state {
+            ShellState::Loading { frames } => {
+                draw_loading(&mut logical, *frames);
+                *frames += 1;
+                if *frames >= LOADING_FRAMES {
+                    state = ShellState::Offline;
+                }
+            }
+            ShellState::Offline => draw_offline(&mut logical),
+        }
+
+        // Blit the 240x320 logical framebuffer at 2x into the window buffer.
+        for ly in 0..LOGICAL_H {
+            let src = &logical[ly * LOGICAL_W..(ly + 1) * LOGICAL_W];
+            for lx in 0..LOGICAL_W {
+                let c = src[lx];
+                let dx = lx * SCALE;
+                let dy = ly * SCALE;
+                for oy in 0..SCALE {
+                    let row = &mut buf[(dy + oy) * WIN_W + dx..(dy + oy) * WIN_W + dx + SCALE];
+                    row.fill(c);
+                }
+            }
+        }
+
+        window
+            .update_with_buffer(&buf, WIN_W, WIN_H)
+            .expect("failed to present frame");
+    }
+}

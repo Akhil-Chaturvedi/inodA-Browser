@@ -135,6 +135,31 @@ pub fn draw_layout_tree<R: RendererBackend>(
                         );
                     }
                 }
+                Some(crate::dom::Node::Root(_)) => {
+                    // The root has no box or background of its own; descend
+                    // into children. Without this arm the walk dies here and
+                    // renders nothing, because the traversal STARTS at the
+                    // root node.
+                    children_buf.clear();
+                    let mut dom_child_id = document.first_child_of(node_id);
+                    while let Some(c) = dom_child_id {
+                        let t_node = match document.nodes.get(c) {
+                            Some(crate::dom::Node::Element(d)) => d.taffy_node,
+                            Some(crate::dom::Node::Text(d)) => d.taffy_node,
+                            Some(crate::dom::Node::Root(d)) => d.taffy_node,
+                            _ => None,
+                        };
+
+                        if let Some(tn) = t_node {
+                            children_buf.push((c, tn, abs_x, abs_y));
+                        }
+                        dom_child_id = document.next_sibling_of(c);
+                    }
+
+                    for child in children_buf.iter().rev() {
+                        stack.push(*child);
+                    }
+                }
                 _ => continue,
             }
         }

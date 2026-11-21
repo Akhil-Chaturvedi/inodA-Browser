@@ -349,8 +349,9 @@ fn run_window(screen: Screen) {
 }
 
 fn main() {
-    // Usage: inoda-desktop [<file>] | inoda-desktop --render-test <png>
-    // (--screenshot arrives with task 0.10.)
+    // Usage: inoda-desktop [<file>]
+    //        inoda-desktop --render-test <png>
+    //        inoda-desktop --screenshot <file.html> <out.png>   (task 0.10, headless)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--render-test" {
         // Task 0.5 exit artifact: rect + glyph -> PNG.
@@ -360,6 +361,29 @@ fn main() {
         }
         println!("wrote {}", args[1]);
         return;
+    }
+    if args.len() == 3 && args[0] == "--screenshot" {
+        // Task 0.10: headless pipeline run — render the file and encode the
+        // 240x320 canvas to PNG without opening a window.
+        return match render_page(&args[1]) {
+            Ok(pixmap) => match pixmap.encode_png() {
+                Ok(bytes) => match std::fs::write(&args[2], &bytes) {
+                    Ok(()) => println!("wrote {}", args[2]),
+                    Err(e) => {
+                        eprintln!("screenshot write failed: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("screenshot encode failed: {e:?}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("inoda-desktop: {e}");
+                std::process::exit(1);
+            }
+        };
     }
 
     let screen = match args.as_slice() {

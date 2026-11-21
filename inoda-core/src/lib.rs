@@ -838,4 +838,73 @@ mod tests {
             child_layout.size.width
         );
     }
+
+    #[test]
+    fn test_draw_layout_tree_descends_from_root() {
+        // Regression: the traversal starts at the Root node, whose match arm
+        // previously fell into `_ => continue` without pushing children, so
+        // the walk ended immediately and nothing was ever drawn. Discovered
+        // by the first real-page screenshot (plan 0.10), which came out
+        // entirely blank.
+        use crate::render::{Color, RendererBackend};
+        use std::collections::HashMap;
+
+        struct CountingBackend {
+            fills: usize,
+            glyph_runs: usize,
+        }
+
+        impl RendererBackend for CountingBackend {
+            fn fill_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: Color) {
+                self.fills += 1;
+            }
+            fn stroke_rect(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _w: f32,
+                _h: f32,
+                _line_width: f32,
+                _color: Color,
+            ) {
+            }
+            fn draw_glyphs(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _glyphs: &[cosmic_text::LayoutGlyph],
+                _size: f32,
+                _color: Color,
+            ) {
+                self.glyph_runs += 1;
+            }
+        }
+
+        let mut doc = html::parse_html("<div>hello</div>");
+        let stylesheet = css::StyleSheet::default();
+        css::compute_styles(&mut doc, &stylesheet);
+        let mut fs = cosmic_text::FontSystem::new();
+        let mut cache = HashMap::new();
+        let root = layout::compute_layout(&mut doc, 240.0, 320.0, &mut fs, &mut cache);
+
+        let mut backend = CountingBackend {
+            fills: 0,
+            glyph_runs: 0,
+        };
+        render::draw_layout_tree(
+            &mut backend,
+            &doc,
+            &doc.taffy_tree,
+            doc.root_id,
+            root,
+            0.0,
+            0.0,
+            &cache,
+        );
+        assert!(
+            backend.glyph_runs >= 1,
+            "draw_layout_tree must descend from Root and draw text runs, drew {} glyph runs",
+            backend.glyph_runs
+        );
+    }
 }

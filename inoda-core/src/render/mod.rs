@@ -40,7 +40,10 @@ pub trait RendererBackend {
 pub fn draw_layout_tree<R: RendererBackend>(
     renderer: &mut R,
     document: &crate::dom::Document,
-    layout_tree: &taffy::TaffyTree,
+    // Concrete context type matching Document.taffy_tree; a bare
+    // `taffy::TaffyTree` here defaults to `TaffyTree<()>` and is never the
+    // type the shell actually holds.
+    layout_tree: &taffy::TaffyTree<crate::dom::TextMeasureContext>,
     root_node_id: crate::dom::NodeId,
     root_layout_node_id: taffy::NodeId,
     root_offset_x: f32,

@@ -1,18 +1,29 @@
 //! inoda-desktop: the desktop test shell for the inodA engine.
 //!
-//! Phase-0 skeleton (implementation-plan task 0.4): a minifb window at
-//! 240x320 logical pixels rendered at 2x scale, showing shell-level UI only —
-//! a loading indicator and an offline/error page. The shell starts in the
-//! loading state and falls back to the offline page after roughly two seconds,
-//! because no page source exists yet (page loading is task 0.6; the tiny-skia
-//! RendererBackend is task 0.5).
+//! Task 0.4 built the minifb window (240x320 logical pixels at 2x scale) with
+//! shell-level chrome — a loading indicator and an offline/error page drawn
+//! with an embedded 5x7 bitmap font, deliberately not the engine's text stack,
+//! so chrome renders with no page, no provisioned fonts, and nothing laid out.
 //!
-//! Shell chrome is drawn with an embedded 5x7 bitmap font, deliberately not
-//! the engine's cosmic-text stack: the loading and error states must render
-//! even when the engine has no page, no fonts provisioned (task 0.18), and
-//! nothing laid out. Page content rendering replaces this pipeline in 0.5/0.6.
+//! Task 0.6 wires the end-to-end pipeline: `inoda-desktop <file>` runs
+//! file -> parse -> style -> layout -> draw -> present through the engine and
+//! the tiny-skia backend. Load failure falls back to the offline chrome.
+//! Known Phase-0 limitations: external `<link rel=stylesheet>` CSS is not
+//! fetched (resource loading is plan 5.x — only inline `<style>` applies, and
+//! the A-1 fixture has none, so pages render as unstyled flow on white),
+//! scripts do not execute (1.9), and there is no scrolling (1.7) or input.
+//!
+//! `--render-test <png>` (task 0.5) renders a fixed rect+glyph sample to PNG.
 
+mod backend;
+
+use cosmic_text::{Buffer, FontSystem};
+use inoda_core::render::RendererBackend;
 use minifb::{Key, Window, WindowOptions};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 const LOGICAL_W: usize = 240;
 const LOGICAL_H: usize = 320;
@@ -182,11 +193,164 @@ fn draw_offline(buf: &mut [u32]) {
     draw_centered_text(buf, 160, "NO PAGE LOADED", COL_MUTED);
 }
 
-mod backend;
+/// Task 0.6 end-to-end wiring: file -> parse -> style -> layout -> draw.
+///
+/// External `<link rel=stylesheet>` CSS and scripts are not fetched or
+/// executed yet (resource loading is plan 5.x, script execution 1.9); only
+/// inline `<style>` rules apply via the document's own stylesheet. The shell
+/// paints the white canvas base because the engine draws only explicit
+/// backgrounds — the browser-default page background is host-side, like the
+/// window and event loop themselves.
+fn render_page(path: &str) -> Result<Pixmap, String> {
+    let html_text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read {path}: {e}"))?;
+
+    let mut doc = inoda_core::html::parse_html(&html_text);
+    // The document's own stylesheet (inline <style>) is indexed at parse time;
+    // clone it out so the mutable document borrow and the stylesheet borrow
+    // do not conflict.
+    let stylesheet = doc.stylesheet.clone();
+    inoda_core::css::compute_styles(&mut doc, &stylesheet);
+
+    let mut font_system = FontSystem::new();
+    let mut buffer_cache: HashMap<inoda_core::dom::NodeId, Buffer> = HashMap::new();
+    let root_taffy = inoda_core::layout::compute_layout(
+        &mut doc,
+        LOGICAL_W as f32,
+        LOGICAL_H as f32,
+        &mut font_system,
+        &mut buffer_cache,
+    );
+
+    let mut backend = backend::SkiaBackend::new(
+        LOGICAL_W as u32,
+        LOGICAL_H as u32,
+        Rc::new(RefCell::new(font_system)),
+    );
+    backend.fill_rect(
+        0.0,
+        0.0,
+        LOGICAL_W as f32,
+        LOGICAL_H as f32,
+        inoda_core::render::Color {
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+            a: 0xFF,
+        },
+    );
+    inoda_core::render::draw_layout_tree(
+        &mut backend,
+        &doc,
+        &doc.taffy_tree,
+        doc.root_id,
+        root_taffy,
+        0.0,
+        0.0,
+        &buffer_cache,
+    );
+    Ok(backend.pixmap)
+}
+
+/// Un-premultiply a pixmap pixel for presentation. The page canvas is filled
+/// opaque white before drawing, so alpha is 255 for nearly every pixel; the
+/// general path exists for correctness, not for the common case.
+fn unpremultiply(p: PremultipliedColorU8) -> (u8, u8, u8) {
+    let a = p.alpha();
+    if a == 255 {
+        (p.red(), p.green(), p.blue())
+    } else if a == 0 {
+        (0xFF, 0xFF, 0xFF)
+    } else {
+        let u = |c: u8| ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)) as u8;
+        (u(p.red()), u(p.green()), u(p.blue()))
+    }
+}
+
+/// Blit the 240x320 logical page framebuffer at 2x into the window buffer.
+fn blit_page_2x(pixmap: &Pixmap, buf: &mut [u32]) {
+    let pixels = pixmap.pixels();
+    for ly in 0..LOGICAL_H {
+        for lx in 0..LOGICAL_W {
+            let (r, g, b) = unpremultiply(pixels[ly * LOGICAL_W + lx]);
+            let c = 0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            for oy in 0..SCALE {
+                let row_start = (ly * SCALE + oy) * WIN_W + lx * SCALE;
+                buf[row_start..row_start + SCALE].fill(c);
+            }
+        }
+    }
+}
+
+enum Screen {
+    /// No file requested: loading -> offline chrome transition (task 0.4).
+    Skeleton,
+    /// A file was requested but could not be loaded: the offline chrome is
+    /// the shell-level error page (task 0.4), shown immediately.
+    LoadError,
+    /// A rendered page (task 0.6).
+    Page(Pixmap),
+}
+
+fn run_window(screen: Screen) {
+    let mut window = Window::new("inoda", WIN_W, WIN_H, WindowOptions::default())
+        .expect("failed to open window");
+    window.set_target_fps(FPS_TARGET);
+
+    let mut buf = vec![0u32; WIN_W * WIN_H];
+    let mut logical = vec![0u32; LOGICAL_W * LOGICAL_H];
+    let mut state = match screen {
+        Screen::Page(pixmap) => {
+            // Static page: the engine pipeline has no re-render triggers yet
+            // (no JS, no input, no scrolling in Phase 0), so the pixmap is
+            // presented as-is every frame.
+            blit_page_2x(&pixmap, &mut buf);
+            None
+        }
+        Screen::Skeleton => Some(ShellState::Loading { frames: 0 }),
+        Screen::LoadError => Some(ShellState::Offline),
+    };
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        if let Some(shell) = &mut state {
+            logical.fill(COL_BG);
+            match shell {
+                ShellState::Loading { frames } => {
+                    draw_loading(&mut logical, *frames);
+                    *frames += 1;
+                    if *frames >= LOADING_FRAMES {
+                        *shell = ShellState::Offline;
+                    }
+                }
+                ShellState::Offline => draw_offline(&mut logical),
+            }
+
+            // Blit the 240x320 logical chrome framebuffer at 2x into the
+            // window buffer.
+            for ly in 0..LOGICAL_H {
+                let src = &logical[ly * LOGICAL_W..(ly + 1) * LOGICAL_W];
+                for lx in 0..LOGICAL_W {
+                    let c = src[lx];
+                    let dx = lx * SCALE;
+                    let dy = ly * SCALE;
+                    for oy in 0..SCALE {
+                        let row =
+                            &mut buf[(dy + oy) * WIN_W + dx..(dy + oy) * WIN_W + dx + SCALE];
+                        row.fill(c);
+                    }
+                }
+            }
+        }
+
+        window
+            .update_with_buffer(&buf, WIN_W, WIN_H)
+            .expect("failed to present frame");
+    }
+}
 
 fn main() {
-    // Argument scaffold: `inoda-desktop <file>` arrives with task 0.6,
-    // `--screenshot <png>` with 0.10.
+    // Usage: inoda-desktop [<file>] | inoda-desktop --render-test <png>
+    // (--screenshot arrives with task 0.10.)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--render-test" {
         // Task 0.5 exit artifact: rect + glyph -> PNG.
@@ -197,48 +361,21 @@ fn main() {
         println!("wrote {}", args[1]);
         return;
     }
-    if !args.is_empty() {
-        eprintln!("inoda-desktop: page loading is not implemented yet (plan task 0.6)");
-        std::process::exit(2);
-    }
 
-    let mut window = Window::new("inoda", WIN_W, WIN_H, WindowOptions::default())
-        .expect("failed to open window");
-    window.set_target_fps(FPS_TARGET);
-
-    let mut buf = vec![0u32; WIN_W * WIN_H];
-    let mut logical = vec![0u32; LOGICAL_W * LOGICAL_H];
-    let mut state = ShellState::Loading { frames: 0 };
-
-    while window.is_open() && !window.is_key_down(Key::Escape) {
-        logical.fill(COL_BG);
-        match &mut state {
-            ShellState::Loading { frames } => {
-                draw_loading(&mut logical, *frames);
-                *frames += 1;
-                if *frames >= LOADING_FRAMES {
-                    state = ShellState::Offline;
-                }
+    let screen = match args.as_slice() {
+        [] => Screen::Skeleton,
+        [file] => match render_page(file) {
+            Ok(pixmap) => Screen::Page(pixmap),
+            Err(e) => {
+                eprintln!("inoda-desktop: {e}");
+                Screen::LoadError
             }
-            ShellState::Offline => draw_offline(&mut logical),
+        },
+        _ => {
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png>");
+            std::process::exit(2);
         }
+    };
 
-        // Blit the 240x320 logical framebuffer at 2x into the window buffer.
-        for ly in 0..LOGICAL_H {
-            let src = &logical[ly * LOGICAL_W..(ly + 1) * LOGICAL_W];
-            for lx in 0..LOGICAL_W {
-                let c = src[lx];
-                let dx = lx * SCALE;
-                let dy = ly * SCALE;
-                for oy in 0..SCALE {
-                    let row = &mut buf[(dy + oy) * WIN_W + dx..(dy + oy) * WIN_W + dx + SCALE];
-                    row.fill(c);
-                }
-            }
-        }
-
-        window
-            .update_with_buffer(&buf, WIN_W, WIN_H)
-            .expect("failed to present frame");
-    }
+    run_window(screen);
 }

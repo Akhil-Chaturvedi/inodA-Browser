@@ -1,0 +1,60 @@
+# measurement.txt - Fixture A-1 (first measurement, plan task 0.11)
+
+fixture:  fixtures/a/A-1-wikipedia-mobile-feature-phone (en.m.wikipedia.org/wiki/Feature_phone, captured 2026-11-14)
+shell:    inoda-desktop @ master 10979f1 (parse -> style -> layout -> draw -> present, 240x320)
+reproduce:
+  inoda-desktop --screenshot fixtures/a/A-1-wikipedia-mobile-feature-phone/index.html out.png
+  inoda-desktop fixtures/a/A-1-wikipedia-mobile-feature-phone/index.html   (interactive window, Esc closes)
+
+## Automatable facts (engine-instrumented, this run)
+
+- DOM: 2,213 elements, 2,080 text nodes (643 whitespace-only, 1,437 content-bearing)
+- Layout root: 240 x 54,344 px - the document is ~170 viewport-heights tall; no
+  scrolling exists yet (plan 1.7), so the presented viewport is the first 320 px
+- Rendered pixels: 938 non-white of 76,800 (459 dark text pixels) - the visible
+  content is the <title> string at y=0 plus sparse header text
+- <title>/<head> content renders as visible text: no UA stylesheet exists yet;
+  head children default to display:block (acknowledged-deferred, phase LXVII)
+- External <link rel=stylesheet> NOT fetched (resource loading is plan 5.x):
+  both stylesheets (179 KB + 70 KB) absent -> page renders as unstyled flow
+  on white
+- Scripts: not executed (plan 1.9)
+- Images: layout boxes only; backend draws grey placeholders (decode is plan 4.x)
+- Panics: none across parse, style, layout, draw, and a 60 s presentation run
+- One never-called-path bug was fixed by this measurement cycle:
+  draw_layout_tree never descended from Root (phase LXVII); the blank first
+  screenshot is what exposed it
+
+## READ (human) - is the text readable and in reading order?
+Owner: only "Feature phone - Wikipedia" is visible, left-aligned, with
+"Wikipedia" wrapped onto the next line; everything else is completely white.
+Word-wrap works inside the text run (the wrap point was correct); no other
+content is visible.
+
+## SCROLL (human) - can you reach the article body?
+Owner: nothing else is on the window to scroll to - stuck, as expected
+(scrolling is plan 1.7, not built; the 54,344 px document is unreachable).
+
+## RESPOND (human) - do clicks/keys do anything?
+Owner: none observed - as expected (input is plan 1.4-1.6, not built; only
+Esc closes the window).
+
+## BREAK (human) - what visibly broke?
+Owner + automated draft, merged:
+- unstyled flow - external CSS not fetched (2 stylesheets, 179 KB + 70 KB absent)
+- <title> rendered as visible page text at y=0 (no UA stylesheet yet)
+- <head>-area junk lines at the top of the page
+- images are grey placeholders (decode is plan 4.x)
+- page body unreachable without scrolling
+
+## FEEL (human) - one tag from the vocabulary:
+css-broken (primary - the page is an unstyled near-blank flow; owner
+described it as "completely white" apart from the title line).
+Secondary tag observed: scroll-stuck.
+
+## Phase-closing question (owner): does this feel like a browser yet?
+No - per the owner's description (a blank white window with one wrapped
+title line is not a browser). Per plan 0.11's note this is the expected
+first-measurement baseline: it calibrates the protocol and names the first
+technology gap (css-broken -> stylesheet loading), which the loop rule now
+prioritizes.

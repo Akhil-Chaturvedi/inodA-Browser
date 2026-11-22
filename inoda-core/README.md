@@ -185,7 +185,7 @@ This list is not exhaustive. The engine is a working skeleton, not a production 
 - No networking, resource loading, or URL resolution. The host fetches resources via the `ResourceLoader` trait.
 - No `<video>`, `<canvas>`, `<iframe>`, or form elements. `<img>` has layout support (intrinsic sizing); decoding is the host's responsibility.
 - Inline formatting context is incomplete (no baseline alignment or float interaction).
-- Font loading and fallback are backend-specific and must be provided by the host.
+- Font loading and fallback are backend-specific and must be provided by the host. The desktop shell supplies a deterministic three-face Noto database; see [`../inoda-desktop/src/fonts.rs`](../inoda-desktop/src/fonts.rs) and its Devanagari shaping test.
 - `display: inline` and `inline-block` are parsed but treated identically to block.
 - Layout properties `overflow`, `z-index`, `float`, `clear` are not wired to Taffy (the 0.15 solver implements float/clear; the CSS layer does not parse them yet). `position: absolute` resolves against the nearest positioned ancestor.
 - No `@media`, `@import`, `@keyframes`, CSS variables, or `calc()`.

@@ -17,6 +17,9 @@
 //! `draw_image` draws a placeholder box: decoding image bytes is the host's
 //! job (see inoda-core README), and the decode cache is wired in the image
 //! tasks (plan 2.x), not here.
+//!
+//! Task 0.18 uses the same bundled-only `FontSystem` for layout and swash
+//! rasterization, including the standalone `--render-test` artifact.
 
 use cosmic_text::{Buffer, FontSystem, SwashCache};
 use inoda_core::render::{Color, RendererBackend};
@@ -210,7 +213,7 @@ use cosmic_text::SwashContent::{Color as SwashColor, Mask as SwashMask};
 /// Renders the task 0.5 exit artifact: a filled rect, a stroked rect, and a
 /// line of shaped text, encoded to PNG.
 pub fn run_render_test(out_path: &str) -> Result<(), String> {
-    let font_system = Rc::new(RefCell::new(FontSystem::new()));
+    let font_system = Rc::new(RefCell::new(crate::fonts::bundled_font_system()));
     let mut backend = SkiaBackend::new(240, 320, font_system.clone());
 
     backend.fill_rect(0.0, 0.0, 240.0, 320.0, Color { r: 0xFF, g: 0xFF, b: 0xFF, a: 0xFF });

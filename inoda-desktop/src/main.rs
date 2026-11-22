@@ -20,10 +20,15 @@
 //! resolved values as JSON, keyed by `index:generation` node IDs.
 //! `--dump-layout <file.html>` (task 0.9) additionally runs Taffy and emits
 //! absolute node boxes and shaped text-run geometry with the same IDs.
+//!
+//! Task 0.18 makes shaping independent of the host: the font database starts
+//! empty and loads only bundled Noto Sans, Noto Sans Mono, and Noto Sans
+//! Devanagari Regular faces with a fixed en-US locale.
 
 mod backend;
+mod fonts;
 
-use cosmic_text::{Buffer, FontSystem};
+use cosmic_text::Buffer;
 use inoda_core::render::RendererBackend;
 use minifb::{Key, Window, WindowOptions};
 use std::cell::RefCell;
@@ -221,7 +226,7 @@ fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String
 fn render_page(path: &str) -> Result<Pixmap, String> {
     let mut doc = parse_styled_document(path)?;
 
-    let mut font_system = FontSystem::new();
+    let mut font_system = fonts::bundled_font_system();
     let mut buffer_cache: HashMap<inoda_core::dom::NodeId, Buffer> = HashMap::new();
     let root_taffy = inoda_core::layout::compute_layout(
         &mut doc,
@@ -389,7 +394,7 @@ fn main() {
     if args.len() == 2 && args[0] == "--dump-layout" {
         return match parse_styled_document(&args[1]) {
             Ok(mut document) => {
-                let mut font_system = FontSystem::new();
+                let mut font_system = fonts::bundled_font_system();
                 let mut buffers = HashMap::new();
                 inoda_core::layout::compute_layout(
                     &mut document,

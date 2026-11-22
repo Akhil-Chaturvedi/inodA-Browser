@@ -1,0 +1,19 @@
+{
+    "url":  "https://lite.duckduckgo.com/lite/?q=rust+programming",
+    "captured":  "2026-11-22T01:56:17Z",
+    "method":  "fetch-fixture.ps1 (wget -p -k equivalent)",
+    "cohort":  "b",
+    "index_sha256":  "b56965af1580873477d80c9fa79ea6716c674b049dae237cc7dd20e0bc5a42a4",
+    "files":  [
+                  {
+                      "url":  "https://duckduckgo.com/dist/lr.54c8db90cecb71c0a540.css",
+                      "file":  "assets/lr.54c8db90cecb71c0a540.css.041630f2a9cc",
+                      "sha256":  "4fef6f78afae907b24c89d6c1ba2ebc7cac4cfdd94c0a9dbab7809e6504c2673"
+                  },
+                  {
+                      "url":  "https://duckduckgo.com/t/sl_l",
+                      "file":  "assets/sl_l.img.6e05c5754813",
+                      "sha256":  "cf4724b2f736ed1a0ae6bc28f1ead963d9cd2c1fd87b6ef32e7799fc1c5c8bda"
+                  }
+              ]
+}

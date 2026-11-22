@@ -1,0 +1,6 @@
+/* system color scheme (system contrast) */
+
+@import url("../assets/light-normal-bf538ff1.css.df86ff94e566"); /* default */
+@import url("../assets/light-high-139615cb.css.1668a1b5755c") (not (prefers-color-scheme: dark)) and (prefers-contrast: more);
+@import url("../assets/dark-normal-b6128952.css.c16f2cf3af88") (prefers-color-scheme: dark) and (not (prefers-contrast: more));
+@import url("../assets/dark-high-dd12f301.css.63605500cb22") (prefers-color-scheme: dark) and (prefers-contrast: more);

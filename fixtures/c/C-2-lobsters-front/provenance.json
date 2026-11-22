@@ -1,0 +1,170 @@
+{
+    "url":  "https://lobste.rs/",
+    "captured":  "2026-11-22T02:09:22Z",
+    "method":  "fetch-fixture.ps1 (wget -p -k equivalent)",
+    "cohort":  "c",
+    "notes":  "Static capture only: DOM built by runtime JavaScript is absent by construction; an owner SingleFile recapture may follow plan task 1.9b.",
+    "index_sha256":  "0150365f6df5d229424b17031d93be1b94fe342533e2917eeedde386166c30f9",
+    "files":  [
+                  {
+                      "url":  "https://lobste.rs/application.css",
+                      "file":  "assets/application.css.04d125a8e6c5",
+                      "sha256":  "5a6a090b332d562b2ee0ab6da95090f9860a5277c49c68370c96e2c43693c9d9"
+                  },
+                  {
+                      "url":  "https://lobste.rs/system-system.css",
+                      "file":  "assets/system-system.css.bd4fc81c1f4f",
+                      "sha256":  "f0a40de6c26bb9486ae028148fdabe82ee5afe67484313e9e075d39e89e93a67"
+                  },
+                  {
+                      "url":  "https://lobste.rs/application.js",
+                      "file":  "assets/application.js.80cd13bafef9",
+                      "sha256":  "2faab754bada455b66232d94d6a83347783c6f4e104bd8526904e3b18dfcbcc1"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/ahobson-16.png",
+                      "file":  "assets/ahobson-16.png.a3956e6e4500",
+                      "sha256":  "d32e64c1efd97d05097d9b42549fe9bf1e778de369e8183a28d7a4973888d877"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/Raicuparta-16.png",
+                      "file":  "assets/Raicuparta-16.png.ef3518af94fd",
+                      "sha256":  "967514d63652105b3fc1a0f470e7695b9f6ba956cb6dd666fc0ff21c196186cb"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/olliej-16.png",
+                      "file":  "assets/olliej-16.png.61404ac421fd",
+                      "sha256":  "64621a05c47209d19de213fdf7e92f1cca013c7ee4e5ffd322146566fb3c8fd0"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/rrampage-16.png",
+                      "file":  "assets/rrampage-16.png.390cd181ca7c",
+                      "sha256":  "eb2c22faf1b0cfeeafdb10b800a718af17e9f417f34eb509de405f9f2e4144f4"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/bitshift-16.png",
+                      "file":  "assets/bitshift-16.png.3c7c5e1db4e4",
+                      "sha256":  "1875a966812eacc140d68c68c7daf23172285dffa84d2a44748b1a56b1541686"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/Shorden-16.png",
+                      "file":  "assets/Shorden-16.png.b19849d7ae50",
+                      "sha256":  "94122738e71fb98bfbd8aa6296ad5ddacefb9096776b60c834f2e3aa3875f9bb"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/cgrinds-16.png",
+                      "file":  "assets/cgrinds-16.png.5aec596905c4",
+                      "sha256":  "b2908213d2e2fba286b92273c7aa38188d99f1776844c131dc391745b4427cb5"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/mitsuhiko-16.png",
+                      "file":  "assets/mitsuhiko-16.png.757f9f2f64d6",
+                      "sha256":  "2a1936b6f577b803c44fb03f70bfdf539811edb27ff6f8059b3a230e454ca6e9"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/hugoarnal-16.png",
+                      "file":  "assets/hugoarnal-16.png.c4b090eb253e",
+                      "sha256":  "05a3ba5c420b915304d3297f21f1d72d724da9c7127aee8b94a7c6047d6dcd2a"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/skycam-16.png",
+                      "file":  "assets/skycam-16.png.0ca81bb87c8e",
+                      "sha256":  "8d84dfa1e1c4f114136da439cc2edb36bba91ade0d32673a6b0aaa32341dfedd"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/hoistbypetard-16.png",
+                      "file":  "assets/hoistbypetard-16.png.4145cebde0fa",
+                      "sha256":  "1a5a658d09ff32798feec7db5c39c4e0a58138c6c0e7a64495be63f0318d68d0"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/lina_sh-16.png",
+                      "file":  "assets/lina_sh-16.png.09f5cf520424",
+                      "sha256":  "b03fc9916a306ab7300487fb04adb9007c7eb6e1db161ce1e0c587920ca9fdc0"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/FedericoSchonborn-16.png",
+                      "file":  "assets/FedericoSchonborn-16.png.bf211d7a4abd",
+                      "sha256":  "fb9226a25a88a741bad4f4300e211ac781320f4ce5965e58f9e5a0da0eea1a3b"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/Picnoir-16.png",
+                      "file":  "assets/Picnoir-16.png.e6811fc87af1",
+                      "sha256":  "57668411446aa33a19c97637098ab419622370a16daef2a7072bc13e0ddf57ec"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/itamarst-16.png",
+                      "file":  "assets/itamarst-16.png.7aca9e674819",
+                      "sha256":  "436493fef919dfd1620cfb3d599a9546551a909f92756fe8f1b9426e1ff08698"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/skalnik-16.png",
+                      "file":  "assets/skalnik-16.png.f3e7c0a83299",
+                      "sha256":  "bd63e6677e03363a91e5f603be7abc9cfc01038e6927a694565a3880d8eebe83"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/fanf-16.png",
+                      "file":  "assets/fanf-16.png.4580d54be6ee",
+                      "sha256":  "e8d84e8952d9778c855b3392d0f2dd97314c97866912a24a85e628fb3a7b1d94"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/olex-16.png",
+                      "file":  "assets/olex-16.png.fd48aea915a3",
+                      "sha256":  "b42bfaf8e44a6f0e4c11c8c2f2ae58f0676a854a06c4765930e055afd9d2160c"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/eaj-16.png",
+                      "file":  "assets/eaj-16.png.ff227ba1364d",
+                      "sha256":  "3ff3dc35895bdcae7658c1d30b127b5e62556442164e061827f124776befa75c"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/facundoolano-16.png",
+                      "file":  "assets/facundoolano-16.png.223af95df668",
+                      "sha256":  "fd17e8d9945468897f10a818293e05396e562eb3099a71b841f40fac0f8bfbaf"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/kana-16.png",
+                      "file":  "assets/kana-16.png.c54f49490d57",
+                      "sha256":  "ef5c13f5627ec08875cda61fb38fbba0c20006971aa785139979693ba2f0c185"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/zk-16.png",
+                      "file":  "assets/zk-16.png.14d0e69073e5",
+                      "sha256":  "b63198c666ce33b9a022788feee880a364548eab3b34587fa6bb9d0d4ccf7bcd"
+                  },
+                  {
+                      "url":  "https://lobste.rs/avatars/a4j-16.png",
+                      "file":  "assets/a4j-16.png.2cc5a18d68c3",
+                      "sha256":  "aeb44e3e7d466adbae1b0f742dcec037cad0785e2dc7108277232bcc22bc8bee"
+                  },
+                  {
+                      "url":  "https://lobste.rs/assets/logo-transparent-e4f2f8b4.svg",
+                      "file":  "assets/logo-transparent-e4f2f8b4.svg.8bfd2d90d3d5",
+                      "sha256":  "8e708373deb4063bf7a4117801261bd1ff80c8a2374cdc2e491ea149ed47020b"
+                  },
+                  {
+                      "url":  "https://lobste.rs/assets/merge-8392ca4a.svg",
+                      "file":  "assets/merge-8392ca4a.svg.72740ab8c47c",
+                      "sha256":  "4b96bd8beecb9424a15cc41f4f9721a014ee6ad67e91c579c9ba7c986c260be5"
+                  },
+                  {
+                      "url":  "https://lobste.rs/assets/light-normal-bf538ff1.css",
+                      "file":  "assets/light-normal-bf538ff1.css.df86ff94e566",
+                      "sha256":  "f039f64a786ee24a49e3ead7a37e6d0ebb53da582752dfaff52262c9c7021d8f"
+                  },
+                  {
+                      "url":  "https://lobste.rs/assets/light-high-139615cb.css",
+                      "file":  "assets/light-high-139615cb.css.1668a1b5755c",
+                      "sha256":  "e51957af2f10ecf5cf9499ddb8fb67a85bab3aae36cfeca8095703a7c50574a6"
+                  },
+                  {
+                      "url":  "https://lobste.rs/assets/dark-normal-b6128952.css",
+                      "file":  "assets/dark-normal-b6128952.css.c16f2cf3af88",
+                      "sha256":  "7b78673c549e93d4d73813a1058b802e3bf68a7f297839a8581379a9bf927be8"
+                  },
+                  {
+                      "url":  "https://lobste.rs/assets/dark-high-dd12f301.css",
+                      "file":  "assets/dark-high-dd12f301.css.63605500cb22",
+                      "sha256":  "baed7e479a8a30f2dc9970777ba5a6bb62b87b56d8466aa6ff41470b4ce8d342"
+                  }
+              ]
+}

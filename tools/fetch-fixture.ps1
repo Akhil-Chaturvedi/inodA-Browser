@@ -49,7 +49,9 @@ function Get-UrlToMemory([string]$u) {
     # and would otherwise abort an entire capture.
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $tmp = New-TemporaryFile
-        & curl.exe -sSL -A $UA --compressed -o $tmp.FullName $u 2>$null
+        # Keep curl stderr out of PowerShell's native-error path: under
+        # ErrorActionPreference=Stop it would bypass the retry/exit-code logic.
+        & curl.exe -sL -A $UA --compressed --max-time 30 -o $tmp.FullName $u 2>$null
         $code = $LASTEXITCODE
         if ($code -eq 0) {
             $bytes = [System.IO.File]::ReadAllBytes($tmp.FullName)

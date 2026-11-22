@@ -68,9 +68,13 @@ Every fixture directory carries `provenance.json`:
 - `cohort` — a/b/c/malformed
 - `index_sha256` — hash of the captured HTML at acquisition time
 - `files[]` — every subresource: source URL, local path, SHA-256
+- `notes` — optional capture limitations; cohort-C script captures record that
+  runtime-JavaScript-built DOM is absent by construction
 
 Provenance is what makes a fixture auditable: anyone can re-derive what was captured,
-when, from where, and verify none of the bytes changed since.
+when, from where, and verify none of the bytes changed since. The acquisition script
+limits each request to 30 seconds and retries transient failures three times; missing
+subresources are warnings rather than a reason to discard the page capture.
 
 ## Refresh rule
 
@@ -85,5 +89,23 @@ resembles its live source produces measurements against a page nobody visits.
 | Fixture | Cohort | Source | Captured |
 |---|---|---|---|
 | A-1-wikipedia-mobile-feature-phone | a | en.m.wikipedia.org/wiki/Feature_phone | 2026-11-14 |
+| A-2-hacker-news-item-thread | a | news.ycombinator.com/item?id=1 | 2026-11-21 |
+| A-3-lobsters-thread | a | lobste.rs/s/cmifpg/levent_alpoge_claims_proof_riemann | 2026-11-22 |
+| A-4-github-repo-page | a | github.com/rust-lang/rust | 2026-11-22 |
+| A-5-hi-wikipedia-devanagari | a | hi.m.wikipedia.org/wiki/मोबाइल_फ़ोन | 2026-11-22 |
+| B-1-ddg-lite-results | b | lite.duckduckgo.com/lite/?q=rust+programming | 2026-11-22 |
+| B-2-github-login | b | github.com/login | 2026-11-22 |
+| B-3-wikipedia-userlogin | b | en.m.wikipedia.org/wiki/Special:UserLogin | 2026-11-22 |
+| C-1-hacker-news-front | c | news.ycombinator.com/ | 2026-11-22 |
+| C-2-lobsters-front | c | lobste.rs/ | 2026-11-22 |
+| C-3-github-front | c | github.com/ | 2026-11-22 |
 
-Task 0.2 seeds the remaining Cohort A/B/C pages; this table grows with the corpus.
+The planned old.reddit.com thread and front page could not be captured: old Reddit now
+redirects anonymous requests to a login page. lobste.rs is the recorded substitute for
+both slots because its server-rendered thread and feed pages exercise the same static
+HTML/text-flow technology. Revisit the substitution only if anonymous old-Reddit access
+returns. Cohort-C captures are static snapshots; runtime-JavaScript-built DOM is absent
+by construction, with an owner SingleFile recapture optional after plan task 1.9b.
+
+Task 0.2 verified all eleven fixtures with `inoda-desktop --screenshot`; every pipeline
+run completed without a panic. This table grows with the corpus.

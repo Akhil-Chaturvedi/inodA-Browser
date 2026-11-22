@@ -1,0 +1,34 @@
+{
+    "url":  "https://news.ycombinator.com/item?id=1",
+    "captured":  "2026-11-21T14:38:30Z",
+    "method":  "fetch-fixture.ps1 (wget -p -k equivalent)",
+    "cohort":  "a",
+    "index_sha256":  "259e577807ac8c620cd600c4b95965544a588c15f150f0404927ac759fc4c569",
+    "files":  [
+                  {
+                      "url":  "https://news.ycombinator.com/news.css?OCEzWKluI4lq0wVh0aql",
+                      "file":  "assets/news.css.4a5c57528599",
+                      "sha256":  "fa01f2b42a4054110da8eb2bee11f5c07388ffc617c6f894af19d965af731755"
+                  },
+                  {
+                      "url":  "https://news.ycombinator.com/hn.js?OCEzWKluI4lq0wVh0aql",
+                      "file":  "assets/hn.js.85c3c0ea6957",
+                      "sha256":  "2e38ff883bd36dc4cc26f129f19169b0357cf32059988c926a4f73e5bfaa37f0"
+                  },
+                  {
+                      "url":  "https://news.ycombinator.com/y18.svg",
+                      "file":  "assets/y18.svg.73cf914472e1",
+                      "sha256":  "e1b6622b6ea15f1f48dfda6e720265cd426981d2a7ae1f9d7ddeb8409897c6ff"
+                  },
+                  {
+                      "url":  "https://news.ycombinator.com/s.gif",
+                      "file":  "assets/s.gif.075d363a1390",
+                      "sha256":  "2dfe28cbdb83f01c940de6a88ab86200154fd772d568035ac568664e52068363"
+                  },
+                  {
+                      "url":  "https://news.ycombinator.com/triangle.svg",
+                      "file":  "assets/triangle.svg.c62ffdc782c4",
+                      "sha256":  "3e155f895282e786a1a3c540eba727b4f04865eccbdad5dac17b3c2e184a5bd8"
+                  }
+              ]
+}

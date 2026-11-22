@@ -1,0 +1,329 @@
+{
+    "url":  "https://en.m.wikipedia.org/wiki/Special:UserLogin",
+    "captured":  "2026-11-22T02:02:50Z",
+    "method":  "fetch-fixture.ps1 (wget -p -k equivalent)",
+    "cohort":  "b",
+    "index_sha256":  "abc71c0cb563ed670f395f3af8733555f186772fd7a6ec3e492144c509f94752",
+    "files":  [
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?lang=en\u0026modules=ext.readingLists.bookmark.icons%2Cstyles%7Cext.webauthn.passwordlessLogin.styles%7Cmediawiki.codex.messagebox.styles%7Cmediawiki.hlist%7Cmediawiki.htmlform.codex.styles%7Cmediawiki.htmlform.styles%7Cmediawiki.special.userlogin.common.styles%7Cmediawiki.special.userlogin.login.styles%7Cmobile.init.styles%7Cmobile.special.styles%7Cskins.minerva.codex.styles%7Cskins.minerva.content.styles.images%7Cskins.minerva.icons%2Cstyles\u0026only=styles\u0026skin=minerva",
+                      "file":  "assets/load.php.41f41695f10d",
+                      "sha256":  "3760de04ecce0105696d59dfd077fa72aba6ce1fca402b84ab264c476415f404"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?lang=en\u0026modules=startup\u0026only=scripts\u0026raw=1\u0026safemode=1\u0026skin=minerva",
+                      "file":  "assets/load.php.2b86683351bd",
+                      "sha256":  "d6eb9f28152ba05f0b2b79cf8cc1a98b34a7cab0519216c71ac91269f51a1bb9"
+                  },
+                  {
+                      "url":  "https://en.m.wikipedia.org/static/images/donate/donate.gif",
+                      "file":  "assets/donate.gif.e30f439c0c7d",
+                      "sha256":  "a75bd4e05d6d5be8ca48a4b23e7ecfde9ace483fd4c5f60a82d46288980e2450"
+                  },
+                  {
+                      "url":  "https://en.m.wikipedia.org/static/images/mobile/copyright/wikipedia-wordmark-en-25.svg",
+                      "file":  "assets/wikipedia-wordmark-en-25.svg.abe41fe4ee92",
+                      "sha256":  "169241aebac0b1222230274878e82c34fd51865f825c29516386810fcdbf6fc2"
+                  },
+                  {
+                      "url":  "https://en.m.wikipedia.org/static/images/footer/wikimedia.svg",
+                      "file":  "assets/wikimedia.svg.95bd5f05c8be",
+                      "sha256":  "c989c591b888781ee3bf6ef2f4a273f1509310e0e238579c33602e0fd7b34d02"
+                  },
+                  {
+                      "url":  "https://en.m.wikipedia.org/enwiki/w/resources/assets/mediawiki_compact.svg",
+                      "file":  "assets/mediawiki_compact.svg.977595d6b785",
+                      "sha256":  "1b67fb335bdf11b6aa5262ee4185dcc62140867d06cdda7ecbba759921a65f7d"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmarkOutline\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.1844686dd200",
+                      "sha256":  "c9d48fe94fcc8b35c3365f8f10cb8bda421b34413d1ddf7d77238955de52c8cb"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmarkOutline\u0026variant=invert\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.bb8df63887ab",
+                      "sha256":  "feacbedde54b020ac9d982a64a7ca11f3f79461db268a0f72dc75cb478a1373c"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmarkOutline\u0026variant=progressive\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.f4ced259ade6",
+                      "sha256":  "cd6204f25c4bf2a7adb75d106196a8e05c9dce213648abed82e3323e9a5bf016"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmark\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.ac5593a7b6c0",
+                      "sha256":  "55e5741b8799c4dcc0964ad4b433538dd1aee5311eeccb8336d4d3c7e8e1955f"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmark\u0026variant=invert\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.efec8b345672",
+                      "sha256":  "c704ab2c9fed1937ad33440481663c1b3281cde38e092bade59712220e4fd360"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmark\u0026variant=progressive\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.c78af9c7491b",
+                      "sha256":  "d3a62203c78815769c647c6fd5db9b9d57e036b23047d0d41ded53ce7e4ee404"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmarkList\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.0823edb9e0fa",
+                      "sha256":  "3d6f3375a613cbf3cc0c432c9462d6756e0d0d151e4ac3606eb53b16f6bb71b8"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmarkList\u0026variant=invert\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.d38caf6a46e4",
+                      "sha256":  "227bf8c8a14c8c7fee599ec734b1d701a1d0a2e1c2e6c71e30e6b02c2de8a761"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=ext.readingLists.bookmark.icons\u0026image=bookmarkList\u0026variant=progressive\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=karjy",
+                      "file":  "assets/load.php.2996b52d0a9e",
+                      "sha256":  "f14b06f920511626576ebfc8a22f8cc4db31967f8aa2973e66e370bbb2af3b9a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/resources/src/mediawiki.special.userlogin.login.styles/images/glyph-people-large.png?707d6",
+                      "file":  "assets/glyph-people-large.png.bdd68a09da62",
+                      "sha256":  "e27ffadf06b28029641169001665c2b4cc60270b577a4d0ba5fb4c375eac2cff"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/extensions/MobileFrontend/resources/mobile.init.styles/spinner.svg?5dfcf",
+                      "file":  "assets/spinner.svg.f21801ae37a8",
+                      "sha256":  "895205a101f5f186db0aacc4be5eac8b7648b81e9bdfe4848c4c55cdac000fd9"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.content.styles.images\u0026image=toast.mw-notification-type-error%2C+.mw-notification.mw-notification-type-error\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=swo46",
+                      "file":  "assets/load.php.f0a6f4564f52",
+                      "sha256":  "ddd62707802b95103eb3c55c327c862e110c6ebe44b0351f888707f0b64f58aa"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.content.styles.images\u0026image=a.external%2C+.mw-parser-output+a.external\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=swo46",
+                      "file":  "assets/load.php.7e8da5b55944",
+                      "sha256":  "2d2df02b33f0db01df08d968b19d15ea854567d46a47e5a0ca0eb0438971c03a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.content.styles.images\u0026image=a.external%2C+.mw-parser-output+a.external\u0026variant=reference\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=swo46",
+                      "file":  "assets/load.php.c9cb92724b32",
+                      "sha256":  "997ec9ed01a3b593e8ee922650f701996a62e9dd9b6c34a9d0fe3f8930a51852"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=eye\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.aa3b91673a92",
+                      "sha256":  "47165bd95fe73e681dbcbb96707ae7ddf36b74a55e10075b0ae70ddfdb570120"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=speechBubbleAdd\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.3801ea3f0038",
+                      "sha256":  "7823111066e9cd91f0a297fbe749ac3d0a2af69aa10b3da49d4047272f415dde"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=speechBubbles\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.55c1a5371337",
+                      "sha256":  "cd716d4f1c142dd433eadc3168c2c5d9e340d66c08d86456aaf473c4e88bec36"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=articleRedirect\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.8ad75c70482f",
+                      "sha256":  "f599002552580be3aaeced4fce9567f3627d843032e2dccdb569175f2098e69c"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=die\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.49da5068fc4f",
+                      "sha256":  "b1ceb3f9ed9e9bf599c46cfb1d34a82cad33ef04e54dad4859235bb7c59dc01a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=history\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.786847c1b02f",
+                      "sha256":  "1632950b2ec5dd72b289125cde81f2ae3c1cfcab1c80e52354732764a704a1e6"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=infoFilled\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.a00e29197fe7",
+                      "sha256":  "7d592e0f1e2058408017fa02d7e4cb017aadd88930b3793f46a8f27a55f2cbb4"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=qrCode\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.87d1dc9b6749",
+                      "sha256":  "9f13300ea716a0bcbe142017771e376aee3eee92b536797f293a9d16f3c32645"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=share\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.4f0801388324",
+                      "sha256":  "5ae506960e044bf052889f37f9b40c953ff2b1ed8bec58a0112bfd5dda5f07dc"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=language\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.e5a9662265cc",
+                      "sha256":  "929a576729600e83ad4b123eb81530b2bd0b01dd177b2b86a7b50f2e5d762d90"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=quotes\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.0645da11b999",
+                      "sha256":  "b8ef95e55fe595799a48c8465f1c28eb2b306603b165c81da7f0cf8a4326b329"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=wikiText\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.200a9c6ac1b6",
+                      "sha256":  "378bae1a2ef965c5fe387d675a4b65758efd64731be8f5d056af48f613882cf7"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=edit\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.16fcf7eb73af",
+                      "sha256":  "bc6b5488fde68e1e9f9b150ac9804701db92aeee68b9c280527fcb6615f33260"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=editLock\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.d13faa7076c3",
+                      "sha256":  "a237f9c1d44286d7e4eaabcf1b6bdaf9122e1874ee5d80a839b717e4a3ed0fff"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=link\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.e852b911bd18",
+                      "sha256":  "c6a32592d2485cc2af2baaa271b5b92fd5f321a71fadb7c08299a2a92c76a474"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=listBullet\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.a0ef2f6fdc70",
+                      "sha256":  "30d60803e12db78ef1d9a3df4a16f16f914d009eb79144ad6e7bef56507109d8"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=ellipsis\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.e044328d6f3a",
+                      "sha256":  "80e4ad1150afd3bb01b164eccabfeb8c98d76b0a82e7a26bdb9a1ac8b3adccf3"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=heart\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.09f642a5f394",
+                      "sha256":  "a6ff2f09c48d5c05920ab868d2e230820f92419262c89056633a330c9df22dca"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=home\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.66cddecd18d6",
+                      "sha256":  "eb6444d7a5684231834e3a1800eb700c9bec49b27dfb0350d3f84669d5e33f08"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=logIn\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.8a2dea1a6f45",
+                      "sha256":  "dc9c101e37b45507c438aaaea19d765ac5e8f2b2d324f69604418591a17bbb04"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=logOut\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.6d651ac3da4e",
+                      "sha256":  "a7dd0f85b4482a2efadda80d710d6c5cff118edcffadaeecaf60fe79c1fbbde7"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=search\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.8dd319d0435c",
+                      "sha256":  "a7277a3e24f6e992181096deffc315629d077ce44a1491e0818dce0d0acbe28a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=settings\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.e554c48686db",
+                      "sha256":  "c2b0e448cc40ff6734f364a3fe4d181bf4f5da1e68bed02c428540229abd4559"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=menu\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.25dc7b8b6198",
+                      "sha256":  "d1e181cc9b4277466fab22afe12325b90908d1196bcc4de0303bf94596938b1f"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=mapPin\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.0e142e8b0b61",
+                      "sha256":  "62ad9c31b72907174516ff06b0fe097e07a3134a7b5c113133e70f187079686a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=block\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.a409ce8727a2",
+                      "sha256":  "ff1bb85beb2a73097ecddacb534f94c4c18f00d91db9d945a3ad860448fa8fde"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=unBlock\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.0e0e08ad4504",
+                      "sha256":  "5d309f0fcdde3bce9b022730adce5c7b15ab4c88bb967c94066fc2171f210c8a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=lock\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.d7624cfd9476",
+                      "sha256":  "a5a53ac9e07e7af1ebdc5ee7ff5d72942bed4e514f1a6fc465a2e80aa0b3c85f"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=unLock\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.72bfdd348360",
+                      "sha256":  "8708f882bd7e7f951c11cbb0804acff8b3b248eaadca30d02f58660b269e127a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=star\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.a3aef90c337a",
+                      "sha256":  "b64f229c06f22e117cc6a5a7ff813393e9d69a0f875f85e787a22f261f33a55d"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=halfStar\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.7d15442d0575",
+                      "sha256":  "91a7d69bbb9a17cdd7411ff0bf66675ed91bacba13a071bfb5affbf4ce0a0cf6"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=unStar\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.db178fb6e8b9",
+                      "sha256":  "6cde1c50bd80d83f0b09a9e625753f5e84eb0c830c1c1817b2c3b95ec59b753d"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=trash\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.353da93efc87",
+                      "sha256":  "54087904ddbbe219a75fe2330513649fb53b45c773893f9bf4266d39feba9c45"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=move\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.ba12831a1b36",
+                      "sha256":  "0b348e995403c7188c1ef4e2ab83da83405e226118e30e74f862735c0fb1c763"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userAdd\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.04849db39bb9",
+                      "sha256":  "c7827f4f581cc256e6672937411e8b83df5df1106942d5016b0957e200484acc"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userAvatar\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.ffef28d2eb9d",
+                      "sha256":  "f5e3207be83cb8a9c9aa57d52d6f4ccf5c60e8aad085dd3abc4900a025643eae"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userAvatarOutline\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.b1646ab8a4b7",
+                      "sha256":  "4aa03e3495bcd6f35a7d306324d9f4a4631b9d4bb42dddd50395c1ee49b5a3d8"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userContributions\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.c64b79517d0b",
+                      "sha256":  "832fab30ba363b6b25227d8a5d775738943073232dce17a2375d5911c2387164"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userGroup\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.5f28062bd07a",
+                      "sha256":  "281b5e19eaea868291a8ef73940b8c0602d222c28fcb4835590c4b86a36dd582"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userTalk\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.5abe7a4cb920",
+                      "sha256":  "bed8b41921757c0810a20d73af5f37bfb7215cfe4eaef4443db367980025b0bd"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userTemporary\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.d7f484aa4f2a",
+                      "sha256":  "1f24c61c76463fc1dd024005e10a0996c1768a13d4b80ce7e49f2b6f7caf74ca"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=userTemporaryLocation\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.cf35d52023e8",
+                      "sha256":  "97f22d7b5191aa245398421ffc66fdfbf36852e8a160c3dfcbf8996ca10ed3c7"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=watchlist\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.f882324671c4",
+                      "sha256":  "97a57c6da870f6038bf10af1f96342bad22bebb9b1806f95dcd4c804e75f151a"
+                  },
+                  {
+                      "url":  "https://en.wikipedia.org/w/load.php?modules=skins.minerva.icons\u0026image=logoWikidata\u0026format=original\u0026lang=en\u0026skin=minerva\u0026version=ozc9t",
+                      "file":  "assets/load.php.528233843096",
+                      "sha256":  "9c28ca423361ea473b70315b51a625469cb9ada8f863317222559faeb13fdf2f"
+                  }
+              ]
+}

@@ -27,7 +27,7 @@ See [inoda-core/ARCHITECTURE.md](inoda-core/ARCHITECTURE.md) for data flow, data
 
 ### inoda-desktop
 
-The desktop test shell. A minifb window at 240x320 logical pixels rendered at 2x scale, with shell-level loading and offline states drawn by an embedded bitmap font. `inoda-desktop <file>` loads a local file through the full engine pipeline (parse, style, layout, tiny-skia draw) and presents it; `--screenshot <file.html> <out.png>` runs the same pipeline headlessly to a PNG. `--dump-dom <file.html>` prints the parsed arena as indented, escaped HTML without opening a window. External `<link rel=stylesheet>` CSS, scripts, and scrolling are not wired yet (implementation-plan tasks 5.x, 1.9, 1.7), so pages render as unstyled flow on white. Esc closes the window.
+The desktop test shell. A minifb window at 240x320 logical pixels rendered at 2x scale, with shell-level loading and offline states drawn by an embedded bitmap font. `inoda-desktop <file>` loads a local file through the full engine pipeline (parse, style, layout, tiny-skia draw) and presents it; `--screenshot <file.html> <out.png>` runs the same pipeline headlessly to a PNG. `--dump-dom <file.html>` prints the parsed arena as indented, escaped HTML without opening a window. `--dump-styles <file.html>` runs the cascade and prints per-node resolved styles as JSON. External `<link rel=stylesheet>` CSS, scripts, and scrolling are not wired yet (implementation-plan tasks 5.x, 1.9, 1.7), so pages render as unstyled flow on white. Esc closes the window.
 
 ## Current state
 

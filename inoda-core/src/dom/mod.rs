@@ -18,14 +18,15 @@
 //!
 //! `dump_dom` serializes the current arena as indented, escaped HTML for
 //! diagnostics. It is iterative and reconstructs class and recognized inline
-//! style declarations from their dedicated storage.
+//! style declarations from their dedicated storage. `dump_styles` emits the
+//! resolved element and text styles as JSON with stable node identifiers.
 
 use generational_arena::{Arena, Index};
 
 mod dump;
 mod tags;
 
-pub use dump::dump_dom;
+pub use dump::{dump_dom, dump_styles};
 
 pub const MAX_ATTRIBUTES: usize = 32;
 pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 16384; // 16 KB per attribute

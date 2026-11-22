@@ -28,7 +28,7 @@ Early development. The engine can parse simple pages, apply stylesheets, lay out
 src/
   lib.rs -- crate root, re-exports modules, integration tests
   dom/mod.rs -- generational arena DOM: Document, Node, ElementData, TextData, ComputedStyle, TextComputedStyle
-  dom/dump.rs -- iterative, escaped diagnostic HTML serialization of the arena
+  dom/dump.rs -- iterative HTML and per-node computed-style JSON diagnostics
   html/mod.rs -- html5gum token loop, streams HTML into the arena
   css/mod.rs -- CSS parser, specificity, cascade, inheritance, shorthand expansion
   layout/mod.rs -- arena DOM -> TaffyTree builder, text buffer pre-population, dimension parsing
@@ -53,7 +53,7 @@ Attribute keys and values are stored as `String`. To prevent OOM attacks from un
 - `styles_dirty: bool` -- tracks if `<style>` tags were added or removed, triggering a clean stylesheet rebuild. Individual nodes also bear `styles_dirty` markers to skip cascade matching on unchanged subtrees.
 - `dead_nodes: Vec<NodeId>` -- iterative deletion queue used by `remove_node` and batched by `collect_garbage()`.
 
-Node deletion is iterative (queue-based) to avoid stack overflow on deeply nested trees. `dump_dom()` likewise uses an explicit event stack to serialize the current arena as indented HTML; it escapes text and attribute values and reconstructs `class` and recognized inline-style declarations from their dedicated storage. It is a diagnostic view of arena state, not a byte-faithful copy of the input HTML (see `dom/dump.rs` tests).
+Node deletion is iterative (queue-based) to avoid stack overflow on deeply nested trees. `dump_dom()` likewise uses an explicit event stack to serialize the current arena as indented HTML; it escapes text and attribute values and reconstructs `class` and recognized inline-style declarations from their dedicated storage. It is a diagnostic view of arena state, not a byte-faithful copy of the input HTML (see `dom/dump.rs` tests). `dump_styles()` emits document-order JSON for every root, element, and text node: elements include every retained `ComputedStyle` field, text nodes include inherited font size and color, and `index:generation` IDs plus parent IDs support scripted joins with layout output.
 
 ### html
 
@@ -173,7 +173,7 @@ Reports are written under `target/criterion/`. CI can use `cargo bench --no-run`
 cargo test
 ```
 
-Tests in `lib.rs` cover HTML parsing, CSS combinator matching, inline style shorthand expansion, unrecognized property discarding, display normalization, JS bridge round-trips, iterative DOM node deletion, whitespace text node preservation, JS infinite loop interruption, and attribute value security limits. `dom/dump.rs` tests HTML escaping, inline-style reconstruction, void elements, and iterative serialization of a 2,048-level tree.
+Tests in `lib.rs` cover HTML parsing, CSS combinator matching, inline style shorthand expansion, unrecognized property discarding, display normalization, JS bridge round-trips, iterative DOM node deletion, whitespace text node preservation, JS infinite loop interruption, and attribute value security limits. `dom/dump.rs` tests HTML escaping, inline-style reconstruction, void elements, iterative serialization of a 2,048-level tree, computed/inherited style values, and JSON string escaping.
 
 ## Limitations
 

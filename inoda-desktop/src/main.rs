@@ -16,6 +16,8 @@
 //! `--render-test <png>` (task 0.5) renders a fixed rect+glyph sample to PNG.
 //! `--dump-dom <file.html>` (task 0.7) serializes the parsed arena as indented,
 //! escaped HTML without running style, layout, drawing, or opening a window.
+//! `--dump-styles <file.html>` (task 0.8) runs the cascade and emits per-node
+//! resolved values as JSON, keyed by `index:generation` node IDs.
 
 mod backend;
 
@@ -195,6 +197,17 @@ fn draw_offline(buf: &mut [u32]) {
     draw_centered_text(buf, 160, "NO PAGE LOADED", COL_MUTED);
 }
 
+fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String> {
+    let html_text = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read {path}: {error}"))?;
+    let mut document = inoda_core::html::parse_html(&html_text);
+    // Clone the document's inline stylesheet so the mutable document borrow
+    // and the stylesheet borrow do not conflict during the cascade.
+    let stylesheet = document.stylesheet.clone();
+    inoda_core::css::compute_styles(&mut document, &stylesheet);
+    Ok(document)
+}
+
 /// Task 0.6 end-to-end wiring: file -> parse -> style -> layout -> draw.
 ///
 /// External `<link rel=stylesheet>` CSS and scripts are not fetched or
@@ -204,15 +217,7 @@ fn draw_offline(buf: &mut [u32]) {
 /// backgrounds — the browser-default page background is host-side, like the
 /// window and event loop themselves.
 fn render_page(path: &str) -> Result<Pixmap, String> {
-    let html_text = std::fs::read_to_string(path)
-        .map_err(|e| format!("could not read {path}: {e}"))?;
-
-    let mut doc = inoda_core::html::parse_html(&html_text);
-    // The document's own stylesheet (inline <style>) is indexed at parse time;
-    // clone it out so the mutable document borrow and the stylesheet borrow
-    // do not conflict.
-    let stylesheet = doc.stylesheet.clone();
-    inoda_core::css::compute_styles(&mut doc, &stylesheet);
+    let mut doc = parse_styled_document(path)?;
 
     let mut font_system = FontSystem::new();
     let mut buffer_cache: HashMap<inoda_core::dom::NodeId, Buffer> = HashMap::new();
@@ -355,6 +360,7 @@ fn main() {
     //        inoda-desktop --render-test <png>
     //        inoda-desktop --screenshot <file.html> <out.png>   (task 0.10, headless)
     //        inoda-desktop --dump-dom <file.html>               (task 0.7)
+    //        inoda-desktop --dump-styles <file.html>            (task 0.8)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
@@ -364,6 +370,15 @@ fn main() {
             }
             Err(error) => {
                 eprintln!("could not read {}: {error}", args[1]);
+                std::process::exit(1);
+            }
+        };
+    }
+    if args.len() == 2 && args[0] == "--dump-styles" {
+        return match parse_styled_document(&args[1]) {
+            Ok(document) => print!("{}", inoda_core::dom::dump_styles(&document)),
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
             }
         };
@@ -411,7 +426,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --dump-dom <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --dump-dom <file.html> | --dump-styles <file.html>");
             std::process::exit(2);
         }
     };

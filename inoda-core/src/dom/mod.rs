@@ -27,6 +27,7 @@ mod dump;
 mod tags;
 
 pub use dump::{dump_dom, dump_styles};
+pub(crate) use dump::{node_key, push_json_number, push_json_string};
 
 pub const MAX_ATTRIBUTES: usize = 32;
 pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 16384; // 16 KB per attribute

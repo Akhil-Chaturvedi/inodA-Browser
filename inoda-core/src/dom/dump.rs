@@ -385,6 +385,10 @@ fn push_keyword_field(output: &mut String, first: &mut bool, name: &str, value: 
 
 fn push_number_field(output: &mut String, first: &mut bool, name: &str, value: f32) {
     push_field_prefix(output, first, name);
+    push_json_number(output, value);
+}
+
+pub(crate) fn push_json_number(output: &mut String, value: f32) {
     if value.is_finite() {
         output.push_str(&format!("{value:?}"));
     } else {

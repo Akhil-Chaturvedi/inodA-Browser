@@ -18,6 +18,8 @@
 //! escaped HTML without running style, layout, drawing, or opening a window.
 //! `--dump-styles <file.html>` (task 0.8) runs the cascade and emits per-node
 //! resolved values as JSON, keyed by `index:generation` node IDs.
+//! `--dump-layout <file.html>` (task 0.9) additionally runs Taffy and emits
+//! absolute node boxes and shaped text-run geometry with the same IDs.
 
 mod backend;
 
@@ -361,6 +363,7 @@ fn main() {
     //        inoda-desktop --screenshot <file.html> <out.png>   (task 0.10, headless)
     //        inoda-desktop --dump-dom <file.html>               (task 0.7)
     //        inoda-desktop --dump-styles <file.html>            (task 0.8)
+    //        inoda-desktop --dump-layout <file.html>            (task 0.9)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
@@ -377,6 +380,26 @@ fn main() {
     if args.len() == 2 && args[0] == "--dump-styles" {
         return match parse_styled_document(&args[1]) {
             Ok(document) => print!("{}", inoda_core::dom::dump_styles(&document)),
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
+    if args.len() == 2 && args[0] == "--dump-layout" {
+        return match parse_styled_document(&args[1]) {
+            Ok(mut document) => {
+                let mut font_system = FontSystem::new();
+                let mut buffers = HashMap::new();
+                inoda_core::layout::compute_layout(
+                    &mut document,
+                    LOGICAL_W as f32,
+                    LOGICAL_H as f32,
+                    &mut font_system,
+                    &mut buffers,
+                );
+                print!("{}", inoda_core::layout::dump_layout(&document, &buffers));
+            }
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
@@ -426,7 +449,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --dump-dom <file.html> | --dump-styles <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };

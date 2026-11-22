@@ -43,8 +43,15 @@
 //! (plan tasks 2.x and 3.5/3.6 wire them in). calc() is resolved in the cascade
 //! (plan tasks 2.7/2.8); Taffy-side calc is a host-handle API
 //! (`LengthPercentage::calc` takes an opaque pointer) this engine does not use.
+//!
+//! `dump_layout` serializes absolute node boxes and shaped text runs as JSON
+//! using the same parent-offset rule as the renderer. It does not mutate the
+//! document or buffers, and retains nodes whose layout result is unavailable.
 
 use std::collections::HashMap;
+
+mod dump;
+pub use dump::dump_layout;
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Wrap};
 use taffy::{

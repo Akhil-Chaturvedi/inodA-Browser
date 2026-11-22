@@ -32,6 +32,7 @@ src/
   html/mod.rs -- html5gum token loop, streams HTML into the arena
   css/mod.rs -- CSS parser, specificity, cascade, inheritance, shorthand expansion
   layout/mod.rs -- arena DOM -> TaffyTree builder, text buffer pre-population, dimension parsing
+  layout/dump.rs -- absolute node-box and shaped text-run JSON diagnostics
   render/mod.rs -- Taffy layout + arena DOM -> renderer backend draw calls
   js/mod.rs -- QuickJS runtime with document.*, console.*, cooperative timers
 ```
@@ -84,6 +85,8 @@ To ensure high performance in embedded HMIs, the layout engine performs work con
 - **Text Measurement**: Intrinsic width calculation and shaping are only re-run if a node is new or its `layout_dirty` flag is set (e.g. after a text content change via JS).
 
 The Taffy measure closure invokes `buffer.set_size()` and counts `layout_runs()` during the solver loop. `TextMeasureContext` stores the last definite width and line count so repeated measure probes at the same width skip redundant `set_size` and counting. Final shaping at resolved widths is performed by `finalize_text_measurements`.
+
+`dump_layout()` is a read-only diagnostic that emits absolute node boxes and shaped text runs as JSON with the same node IDs as `dump_styles()`. Parent offsets match the renderer; each run includes its line box, baseline, and source text. Nodes without a Taffy result have `box: null`, and display-none nodes remain in the output (see `layout/dump.rs` tests).
 
 Layout properties are read from `computed` fields on each arena node.
 
@@ -173,7 +176,7 @@ Reports are written under `target/criterion/`. CI can use `cargo bench --no-run`
 cargo test
 ```
 
-Tests in `lib.rs` cover HTML parsing, CSS combinator matching, inline style shorthand expansion, unrecognized property discarding, display normalization, JS bridge round-trips, iterative DOM node deletion, whitespace text node preservation, JS infinite loop interruption, and attribute value security limits. `dom/dump.rs` tests HTML escaping, inline-style reconstruction, void elements, iterative serialization of a 2,048-level tree, computed/inherited style values, and JSON string escaping.
+Tests in `lib.rs` cover HTML parsing, CSS combinator matching, inline style shorthand expansion, unrecognized property discarding, display normalization, JS bridge round-trips, iterative DOM node deletion, whitespace text node preservation, JS infinite loop interruption, and attribute value security limits. `dom/dump.rs` tests HTML escaping, inline-style reconstruction, void elements, iterative serialization of a 2,048-level tree, computed/inherited style values, and JSON string escaping. `layout/dump.rs` tests absolute boxes, shaped text-run geometry, hidden-node retention, and escaped text.
 
 ## Limitations
 

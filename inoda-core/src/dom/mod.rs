@@ -15,10 +15,17 @@
 //! `ComputedStyle` is stored directly inside `ElementData` and `TextData`, populated once
 //! during style resolution. Layout and rendering read directly from it rather
 //! than scanning dynamic trees.
+//!
+//! `dump_dom` serializes the current arena as indented, escaped HTML for
+//! diagnostics. It is iterative and reconstructs class and recognized inline
+//! style declarations from their dedicated storage.
 
 use generational_arena::{Arena, Index};
 
+mod dump;
 mod tags;
+
+pub use dump::dump_dom;
 
 pub const MAX_ATTRIBUTES: usize = 32;
 pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 16384; // 16 KB per attribute

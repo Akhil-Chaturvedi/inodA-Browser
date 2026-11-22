@@ -14,6 +14,8 @@
 //! scripts do not execute (1.9), and there is no scrolling (1.7) or input.
 //!
 //! `--render-test <png>` (task 0.5) renders a fixed rect+glyph sample to PNG.
+//! `--dump-dom <file.html>` (task 0.7) serializes the parsed arena as indented,
+//! escaped HTML without running style, layout, drawing, or opening a window.
 
 mod backend;
 
@@ -352,7 +354,20 @@ fn main() {
     // Usage: inoda-desktop [<file>]
     //        inoda-desktop --render-test <png>
     //        inoda-desktop --screenshot <file.html> <out.png>   (task 0.10, headless)
+    //        inoda-desktop --dump-dom <file.html>               (task 0.7)
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "--dump-dom" {
+        return match std::fs::read_to_string(&args[1]) {
+            Ok(html) => {
+                let document = inoda_core::html::parse_html(&html);
+                print!("{}", inoda_core::dom::dump_dom(&document));
+            }
+            Err(error) => {
+                eprintln!("could not read {}: {error}", args[1]);
+                std::process::exit(1);
+            }
+        };
+    }
     if args.len() == 2 && args[0] == "--render-test" {
         // Task 0.5 exit artifact: rect + glyph -> PNG.
         if let Err(e) = backend::run_render_test(&args[1]) {
@@ -396,7 +411,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --dump-dom <file.html>");
             std::process::exit(2);
         }
     };

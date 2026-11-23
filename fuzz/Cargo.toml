@@ -1,0 +1,24 @@
+[package]
+name = "inoda-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+inoda-core = { path = "../inoda-core" }
+
+[[bin]]
+name = "fuzz_parse_html"
+path = "fuzz_targets/fuzz_parse_html.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_parse_css"
+path = "fuzz_targets/fuzz_parse_css.rs"
+test = false
+doc = false

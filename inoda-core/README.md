@@ -176,7 +176,7 @@ Reports are written under `target/criterion/`. CI can use `cargo bench --no-run`
 cargo test
 ```
 
-Tests in `lib.rs` cover HTML parsing, CSS combinator matching, inline style shorthand expansion, unrecognized property discarding, display normalization, JS bridge round-trips, iterative DOM node deletion, whitespace text node preservation, JS infinite loop interruption, and attribute value security limits. `dom/dump.rs` tests HTML escaping, inline-style reconstruction, void elements, iterative serialization of a 2,048-level tree, computed/inherited style values, and JSON string escaping. `layout/dump.rs` tests absolute boxes, shaped text-run geometry, hidden-node retention, and escaped text.
+Tests in `lib.rs` cover HTML parsing, CSS combinator matching, inline style shorthand expansion, unrecognized property discarding, display normalization, JS bridge round-trips, iterative DOM node deletion, whitespace text node preservation, JS infinite loop interruption, and attribute value security limits. `dom/dump.rs` tests HTML escaping, inline-style reconstruction, void elements, iterative serialization of a 2,048-level tree, computed/inherited style values, and JSON string escaping. `layout/dump.rs` tests absolute boxes, shaped text-run geometry, hidden-node retention, and escaped text. The separate `../fuzz` crate targets HTML and CSS parser robustness with fixture-derived seeds on Linux nightly CI.
 
 ## Limitations
 

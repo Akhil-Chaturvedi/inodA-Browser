@@ -1,0 +1,26 @@
+name: fuzz
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-fuzz:
+    name: Parser fuzz smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz HTML parser for 60 seconds
+        run: cargo fuzz run fuzz_parse_html -- -max_total_time=60
+
+      - name: Fuzz CSS parser for 60 seconds
+        run: cargo fuzz run fuzz_parse_css -- -max_total_time=60

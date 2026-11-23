@@ -24,6 +24,8 @@
 //! Task 0.18 makes shaping independent of the host: the font database starts
 //! empty and loads only bundled Noto Sans, Noto Sans Mono, and Noto Sans
 //! Devanagari Regular faces with a fixed en-US locale.
+//! `--golden <expected.png> <actual.png>` (task 0.13) compares decoded pixels
+//! exactly and exits non-zero on dimension or pixel drift.
 
 mod backend;
 mod fonts;
@@ -369,6 +371,7 @@ fn main() {
     //        inoda-desktop --dump-dom <file.html>               (task 0.7)
     //        inoda-desktop --dump-styles <file.html>            (task 0.8)
     //        inoda-desktop --dump-layout <file.html>            (task 0.9)
+    //        inoda-desktop --golden <expected.png> <actual.png> (task 0.13)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
@@ -420,6 +423,15 @@ fn main() {
         println!("wrote {}", args[1]);
         return;
     }
+    if args.len() == 3 && args[0] == "--golden" {
+        return match backend::compare_png_files(&args[1], &args[2]) {
+            Ok(()) => println!("golden match: {} == {}", args[1], args[2]),
+            Err(error) => {
+                eprintln!("golden mismatch: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
     if args.len() == 3 && args[0] == "--screenshot" {
         // Task 0.10: headless pipeline run — render the file and encode the
         // 240x320 canvas to PNG without opening a window.
@@ -454,7 +466,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --golden <expected.png> <actual.png> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };

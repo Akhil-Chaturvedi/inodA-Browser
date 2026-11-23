@@ -210,6 +210,63 @@ impl RendererBackend for SkiaBackend {
 // ergonomics (the types come from cosmic-text's re-exports).
 use cosmic_text::SwashContent::{Color as SwashColor, Mask as SwashMask};
 
+/// Compare two PNG files as decoded, premultiplied pixels (task 0.13).
+/// Compression metadata is irrelevant; dimensions and every pixel must match.
+pub fn compare_png_files(expected_path: &str, actual_path: &str) -> Result<(), String> {
+    let expected = Pixmap::load_png(expected_path)
+        .map_err(|error| format!("could not decode expected golden {expected_path}: {error:?}"))?;
+    let actual = Pixmap::load_png(actual_path)
+        .map_err(|error| format!("could not decode actual image {actual_path}: {error:?}"))?;
+    compare_pixmaps(&expected, &actual)
+}
+
+fn compare_pixmaps(expected: &Pixmap, actual: &Pixmap) -> Result<(), String> {
+    if expected.width() != actual.width() || expected.height() != actual.height() {
+        return Err(format!(
+            "golden dimensions differ: expected {}x{}, actual {}x{}",
+            expected.width(),
+            expected.height(),
+            actual.width(),
+            actual.height()
+        ));
+    }
+
+    let mut differing = 0_usize;
+    let mut first = None;
+    for (index, (expected_pixel, actual_pixel)) in expected
+        .pixels()
+        .iter()
+        .zip(actual.pixels())
+        .enumerate()
+    {
+        if expected_pixel == actual_pixel {
+            continue;
+        }
+        differing += 1;
+        if first.is_none() {
+            first = Some((index, *expected_pixel, *actual_pixel));
+        }
+    }
+
+    if differing == 0 {
+        return Ok(());
+    }
+    let (index, expected_pixel, actual_pixel) = first.expect("a differing pixel was counted");
+    let x = index % expected.width() as usize;
+    let y = index / expected.width() as usize;
+    Err(format!(
+        "{differing} differing pixels; first at ({x},{y}): expected rgba({},{},{},{}), actual rgba({},{},{},{})",
+        expected_pixel.red(),
+        expected_pixel.green(),
+        expected_pixel.blue(),
+        expected_pixel.alpha(),
+        actual_pixel.red(),
+        actual_pixel.green(),
+        actual_pixel.blue(),
+        actual_pixel.alpha(),
+    ))
+}
+
 /// Renders the task 0.5 exit artifact: a filled rect, a stroked rect, and a
 /// line of shaped text, encoded to PNG.
 pub fn run_render_test(out_path: &str) -> Result<(), String> {
@@ -243,4 +300,31 @@ pub fn run_render_test(out_path: &str) -> Result<(), String> {
     }
 
     backend.save_png(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_pixmaps;
+    use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+    #[test]
+    fn golden_compare_accepts_equal_pixels_and_rejects_drift() {
+        let expected = Pixmap::new(2, 2).expect("expected pixmap");
+        let mut actual = Pixmap::new(2, 2).expect("actual pixmap");
+        assert!(compare_pixmaps(&expected, &actual).is_ok());
+
+        actual.pixels_mut()[0] = PremultipliedColorU8::from_rgba(1, 2, 3, 255)
+            .expect("valid premultiplied pixel");
+        let error = compare_pixmaps(&expected, &actual).expect_err("drift must fail");
+        assert!(error.contains("1 differing pixels"));
+        assert!(error.contains("first at (0,0)"));
+    }
+
+    #[test]
+    fn golden_compare_rejects_dimension_changes() {
+        let expected = Pixmap::new(2, 2).expect("expected pixmap");
+        let actual = Pixmap::new(1, 2).expect("actual pixmap");
+        let error = compare_pixmaps(&expected, &actual).expect_err("dimensions must match");
+        assert!(error.contains("expected 2x2, actual 1x2"));
+    }
 }

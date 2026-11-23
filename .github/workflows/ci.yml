@@ -1,0 +1,55 @@
+name: ci
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-goldens:
+    name: ${{ matrix.os }} tests and goldens
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            executable: inoda-desktop
+          - os: windows-latest
+            executable: inoda-desktop.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux windowing dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libwayland-cursor0
+
+      - name: Test inoda-core
+        working-directory: inoda-core
+        run: cargo test
+
+      - name: Test inoda-desktop
+        working-directory: inoda-desktop
+        run: cargo test
+
+      - name: Build inoda-desktop
+        working-directory: inoda-desktop
+        run: cargo build
+
+      - name: Generate render-test image
+        shell: bash
+        run: ./inoda-desktop/target/debug/${{ matrix.executable }} --render-test "$RUNNER_TEMP/render-test.png"
+
+      - name: Generate A-2 corpus image
+        shell: bash
+        run: ./inoda-desktop/target/debug/${{ matrix.executable }} --screenshot fixtures/a/A-2-hacker-news-item-thread/index.html "$RUNNER_TEMP/a2-hacker-news-item-thread.png"
+
+      - name: Compare render-test golden
+        shell: bash
+        run: ./inoda-desktop/target/debug/${{ matrix.executable }} --golden goldens/render-test.png "$RUNNER_TEMP/render-test.png"
+
+      - name: Compare A-2 corpus golden
+        shell: bash
+        run: ./inoda-desktop/target/debug/${{ matrix.executable }} --golden goldens/a2-hacker-news-item-thread.png "$RUNNER_TEMP/a2-hacker-news-item-thread.png"

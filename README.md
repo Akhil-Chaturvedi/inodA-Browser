@@ -31,6 +31,8 @@ The desktop test shell. A minifb window at 240x320 logical pixels rendered at 2x
 
 For deterministic shaping, the shell starts with an empty font database and loads only bundled Noto Sans, Noto Sans Mono, and Noto Sans Devanagari Regular faces under a fixed `en-US` locale; host fonts and locale are not consulted. The fonts are OFL 1.1 licensed, with license texts and SHA-256 acquisition provenance in [`inoda-desktop/fonts/`](inoda-desktop/fonts/provenance.json). [`src/fonts.rs`](inoda-desktop/src/fonts.rs) contains the database constructor and a Devanagari `.notdef` regression test.
 
+`--golden <expected.png> <actual.png>` decodes two PNGs and requires identical dimensions and premultiplied pixels; drift prints a mismatch count and the first differing coordinate and exits non-zero. Committed baselines are `goldens/render-test.png` and `goldens/a2-hacker-news-item-thread.png`. The workflow in `.github/workflows/ci.yml` runs both crates' tests and regenerates/compares both images on Ubuntu and Windows. Update goldens only as a deliberate visual change, never to hide an unexplained regression.
+
 ## Current state
 
 HTML is tokenized via `html5gum` and built into an intrusive linked-list arena DOM (`generational_arena`); tree shape follows engine-local rules, not the full HTML parsing algorithm used in major browsers. Each node stores parent, child, and sibling pointers directly for O(1) traversal and mutation. Tag names for standard HTML elements are interned as `DefaultAtom`; custom element names use a heap-allocated `String` variant (`LocalName`) to avoid exhausting the global intern pool.

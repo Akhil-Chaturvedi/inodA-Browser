@@ -1,0 +1,39 @@
+{
+    "viewport":  {
+                     "width":  240,
+                     "height":  320,
+                     "epsilon":  0.5
+                 },
+    "fixtures":  {
+                     "A-1-wikipedia-mobile-feature-phone":  {
+                                                                "max_text_overlap_pairs":  2029,
+                                                                "max_horizontal_overflow_nodes":  19,
+                                                                "max_horizontal_overflow_millipx":  82000,
+                                                                "root_height_px":  55016
+                                                            },
+"A-2-hacker-news-item-thread":  {
+                                                          "max_text_overlap_pairs":  55,
+                                                         "max_horizontal_overflow_nodes":  0,
+                                                         "max_horizontal_overflow_millipx":  0,
+                                                         "root_height_px":  1392
+                                                     },
+                     "A-3-lobsters-thread":  {
+                                                 "max_text_overlap_pairs":  10,
+                                                 "max_horizontal_overflow_nodes":  0,
+                                                 "max_horizontal_overflow_millipx":  0,
+                                                 "root_height_px":  113299
+                                             },
+                     "A-4-github-repo-page":  {
+                                                  "max_text_overlap_pairs":  127,
+                                                  "max_horizontal_overflow_nodes":  0,
+                                                  "max_horizontal_overflow_millipx":  0,
+                                                  "root_height_px":  25229
+                                              },
+                     "A-5-hi-wikipedia-devanagari":  {
+                                                         "max_text_overlap_pairs":  215,
+                                                         "max_horizontal_overflow_nodes":  0,
+                                                         "max_horizontal_overflow_millipx":  0,
+                                                         "root_height_px":  51035
+                                                     }
+                 }
+}

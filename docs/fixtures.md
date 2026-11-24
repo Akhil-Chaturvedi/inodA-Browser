@@ -108,4 +108,6 @@ returns. Cohort-C captures are static snapshots; runtime-JavaScript-built DOM is
 by construction, with an owner SingleFile recapture optional after plan task 1.9b.
 
 Task 0.2 verified all eleven fixtures with `inoda-desktop --screenshot`; every pipeline
-run completed without a panic. This table grows with the corpus.
+run completed without a panic. Task 0.14 adds `tools/check-cohort-a.ps1` and the committed
+regression limits in `tools/cohort-a-baseline.json`; the script reports current layout gaps
+without treating them as correct rendering. This table grows with the corpus.

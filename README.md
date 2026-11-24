@@ -76,6 +76,8 @@ cargo run
 
 Parser fuzzing lives in `fuzz/` with `fuzz_parse_html` and `fuzz_parse_css` over the existing parsers. Their initial corpora are unchanged HN/DDG fixture HTML and CSS. On Linux with nightly Rust, run `cargo install cargo-fuzz --locked`, then `cargo fuzz run fuzz_parse_html -- -max_total_time=60` or `cargo fuzz run fuzz_parse_css -- -max_total_time=60` from the repository root. `.github/workflows/fuzz.yml` performs both 60-second smoke runs on Ubuntu nightly; libFuzzer execution is not part of the Windows development test path.
 
+After building the desktop shell, `powershell -File tools/check-cohort-a.ps1` runs the screenshot, DOM/style dump, and layout checks for every cohort-A fixture. It fails on panics, invalid JSON/geometry, non-positive root height, or text overlap/horizontal overflow beyond `tools/cohort-a-baseline.json`. Current gaps are printed even when they are at baseline and the run passes. Use `-UpdateBaseline` only for an intentional layout change; the layout-check stage is separate so task 2.17 can add property-coverage checks without changing process handling.
+
 ## License
 
 See repository root for license information.

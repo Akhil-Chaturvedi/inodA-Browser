@@ -23,7 +23,14 @@ For every fixture named by the `[MEASURE]` task:
    inoda-desktop <fixture>/index.html
    ```
 
-   Add dump, performance, memory, and acceptance commands as those instruments land.
+   For cohort A, also run `powershell -File tools/check-cohort-a.ps1` after building the
+   desktop shell. It checks screenshots, DOM/style dumps, root height, text-run overlap,
+   horizontal overflow, and panics. Overlap/overflow limits live in
+   `tools/cohort-a-baseline.json`; being at a known-gap baseline is a regression-floor
+   pass, not a claim of correct layout. Change that file only through a deliberate
+   `-UpdateBaseline` run after an intentional layout change.
+
+   Add dump, performance, memory, and other acceptance commands as those instruments land.
 3. Record automatable facts from tool output: DOM/text-node counts, layout dimensions,
    overflow and overlap checks, missing resources, script/image limitations, timing,
    memory, and panics. Do not convert an expected future capability into a pass.

@@ -30,7 +30,11 @@ For every fixture named by the `[MEASURE]` task:
    pass, not a claim of correct layout. Change that file only through a deliberate
    `-UpdateBaseline` run after an intentional layout change.
 
-   Add dump, performance, memory, and other acceptance commands as those instruments land.
+   `inoda-desktop --perf <fixture>/index.html` reports stage timings, glyph counters,
+   and a two-second warm-font full-pipeline execution rate. Record the JSON numbers
+   under automatable facts rather than hand-estimating responsiveness.
+
+   Add memory and other acceptance commands as those instruments land.
 3. Record automatable facts from tool output: DOM/text-node counts, layout dimensions,
    overflow and overlap checks, missing resources, script/image limitations, timing,
    memory, and panics. Do not convert an expected future capability into a pass.

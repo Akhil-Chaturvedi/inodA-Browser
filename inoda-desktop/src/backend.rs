@@ -19,13 +19,23 @@
 //! tasks (plan 2.x), not here.
 //!
 //! Task 0.18 uses the same bundled-only `FontSystem` for layout and swash
-//! rasterization, including the standalone `--render-test` artifact.
+//! rasterization, including the standalone `--render-test` artifact. Task 0.16
+//! tracks glyph requests and unique cache keys; the byte estimate includes
+//! fixed key/image records and raster payloads, not allocator/hash capacity.
 
-use cosmic_text::{Buffer, FontSystem, SwashCache};
+use cosmic_text::{Buffer, CacheKey, FontSystem, SwashCache};
 use inoda_core::render::{Color, RendererBackend};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use tiny_skia::{Paint, Pixmap, PremultipliedColorU8, Rect, Stroke, Transform};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GlyphCacheStats {
+    pub requests: u64,
+    pub unique_glyphs: u64,
+    pub estimate_bytes: usize,
+}
 
 pub struct SkiaBackend {
     pub pixmap: Pixmap,
@@ -33,6 +43,9 @@ pub struct SkiaBackend {
     // shaped buffers are only meaningful inside this database.
     font_system: Rc<RefCell<FontSystem>>,
     swash_cache: SwashCache,
+    seen_glyph_keys: HashSet<CacheKey>,
+    glyph_requests: u64,
+    glyph_cache_estimate_bytes: usize,
 }
 
 impl SkiaBackend {
@@ -41,6 +54,21 @@ impl SkiaBackend {
             pixmap: Pixmap::new(width, height).expect("pixmap allocation"),
             font_system,
             swash_cache: SwashCache::new(),
+            seen_glyph_keys: HashSet::new(),
+            glyph_requests: 0,
+            glyph_cache_estimate_bytes: 0,
+        }
+    }
+
+    pub fn glyph_cache_stats(&self) -> GlyphCacheStats {
+        GlyphCacheStats {
+            requests: self.glyph_requests,
+            unique_glyphs: self
+                .seen_glyph_keys
+                .len()
+                .try_into()
+                .unwrap_or(u64::MAX),
+            estimate_bytes: self.glyph_cache_estimate_bytes,
         }
     }
 
@@ -114,10 +142,19 @@ impl RendererBackend for SkiaBackend {
             // Bakes the run origin (x, baseline y) and subpixel quantization
             // into a pixel-aligned position plus a cache key.
             let physical = glyph.physical((x, y), 1.0);
+            self.glyph_requests += 1;
+            let new_key = self.seen_glyph_keys.insert(physical.cache_key);
             let image = match self.swash_cache.get_image(&mut font_system, physical.cache_key) {
                 Some(image) => image,
                 None => continue,
             };
+            if new_key {
+                // Estimate unique cache payload plus fixed key/image records.
+                // Allocator and hash-table capacity overheads are not included.
+                self.glyph_cache_estimate_bytes += std::mem::size_of::<CacheKey>()
+                    + std::mem::size_of::<cosmic_text::SwashImage>()
+                    + image.data.len();
+            }
 
             // Image origin relative to the glyph origin (baseline): swash
             // placement.top is measured downward from the baseline, glyph ink
@@ -304,8 +341,47 @@ pub fn run_render_test(out_path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_pixmaps;
+    use super::{compare_pixmaps, SkiaBackend};
+    use cosmic_text::{Attrs, Buffer, Metrics, Shaping};
+    use inoda_core::render::{Color, RendererBackend};
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+    #[test]
+    fn glyph_cache_counters_track_unique_rasters() {
+        let fonts = Rc::new(RefCell::new(crate::fonts::bundled_font_system()));
+        let mut backend = SkiaBackend::new(240, 320, fonts.clone());
+        let mut buffer = Buffer::new(&mut fonts.borrow_mut(), Metrics::new(16.0, 19.2));
+        buffer.set_text(&mut fonts.borrow_mut(), "AA", Attrs::new(), Shaping::Advanced);
+        buffer.shape_until_scroll(&mut fonts.borrow_mut(), false);
+        let mut entries_after_first_pass = 0;
+        for pass in 0..2 {
+            for run in buffer.layout_runs() {
+                backend.draw_glyphs(
+                    0.0,
+                    run.line_y,
+                    run.glyphs,
+                    16.0,
+                    Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                );
+            }
+            if pass == 0 {
+                entries_after_first_pass = backend.glyph_cache_stats().unique_glyphs;
+            }
+        }
+        let stats = backend.glyph_cache_stats();
+        assert_eq!(stats.requests, 4);
+        // The two A glyphs have different quantized subpixel x positions.
+        assert!(entries_after_first_pass >= 1);
+        assert_eq!(stats.unique_glyphs, entries_after_first_pass);
+        assert!(stats.estimate_bytes > 0);
+    }
 
     #[test]
     fn golden_compare_accepts_equal_pixels_and_rejects_drift() {

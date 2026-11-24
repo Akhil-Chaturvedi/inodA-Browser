@@ -26,16 +26,19 @@
 //! Devanagari Regular faces with a fixed en-US locale.
 //! `--golden <expected.png> <actual.png>` (task 0.13) compares decoded pixels
 //! exactly and exits non-zero on dimension or pixel drift.
+//! `--perf <file.html>` (task 0.16) reports warm-run stage timings/counters and
+//! a two-second warm-font full-pipeline execution rate as JSON.
 
 mod backend;
 mod fonts;
 
-use cosmic_text::Buffer;
+use cosmic_text::{Buffer, FontSystem};
 use inoda_core::render::RendererBackend;
 use minifb::{Key, Window, WindowOptions};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 const LOGICAL_W: usize = 240;
@@ -206,15 +209,67 @@ fn draw_offline(buf: &mut [u32]) {
     draw_centered_text(buf, 160, "NO PAGE LOADED", COL_MUTED);
 }
 
-fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String> {
+#[derive(Debug, Default, Clone, Copy)]
+struct ParseStats {
+    source_bytes: usize,
+    read_ms: f64,
+    parse_ms: f64,
+    style_ms: f64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PageRenderStats {
+    parse: ParseStats,
+    dom_nodes: usize,
+    font_init_ms: f64,
+    layout_build_ms: f64,
+    layout_solver_ms: f64,
+    shaping_ms: f64,
+    render_ms: f64,
+    total_ms: f64,
+    glyph_requests: u64,
+    glyph_cache_entries: u64,
+    glyph_cache_estimate_bytes: usize,
+}
+
+impl PageRenderStats {
+    fn layout_ms(self) -> f64 {
+        self.layout_build_ms + self.layout_solver_ms + self.shaping_ms
+    }
+}
+
+fn parse_styled_document_with_stats(
+    path: &str,
+) -> Result<(inoda_core::dom::Document, ParseStats), String> {
+    let read_started = Instant::now();
     let html_text = std::fs::read_to_string(path)
         .map_err(|error| format!("could not read {path}: {error}"))?;
+    let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
+
+    let parse_started = Instant::now();
     let mut document = inoda_core::html::parse_html(&html_text);
+    let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
+
     // Clone the document's inline stylesheet so the mutable document borrow
     // and the stylesheet borrow do not conflict during the cascade.
+    let style_started = Instant::now();
     let stylesheet = document.stylesheet.clone();
     inoda_core::css::compute_styles(&mut document, &stylesheet);
-    Ok(document)
+    let style_ms = style_started.elapsed().as_secs_f64() * 1000.0;
+
+    Ok((
+        document,
+        ParseStats {
+            source_bytes: html_text.len(),
+            read_ms,
+            parse_ms,
+            style_ms,
+        },
+    ))
+}
+
+fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String> {
+    parse_styled_document_with_stats(path).map(|(document, _)| document)
 }
 
 /// Task 0.6 end-to-end wiring: file -> parse -> style -> layout -> draw.
@@ -226,22 +281,38 @@ fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String
 /// backgrounds — the browser-default page background is host-side, like the
 /// window and event loop themselves.
 fn render_page(path: &str) -> Result<Pixmap, String> {
-    let mut doc = parse_styled_document(path)?;
+    render_page_detailed(path, None).map(|(pixmap, _)| pixmap)
+}
 
-    let mut font_system = fonts::bundled_font_system();
+fn render_page_detailed(
+    path: &str,
+    shared_fonts: Option<Rc<RefCell<FontSystem>>>,
+) -> Result<(Pixmap, PageRenderStats), String> {
+    let pipeline_started = Instant::now();
+    let (mut doc, parse) = parse_styled_document_with_stats(path)?;
+
+    let font_init_started = Instant::now();
+    let (font_system, font_init_ms) = match shared_fonts {
+        Some(font_system) => (font_system, 0.0),
+        None => (
+            Rc::new(RefCell::new(fonts::bundled_font_system())),
+            font_init_started.elapsed().as_secs_f64() * 1000.0,
+        ),
+    };
     let mut buffer_cache: HashMap<inoda_core::dom::NodeId, Buffer> = HashMap::new();
-    let root_taffy = inoda_core::layout::compute_layout(
+    let (root_taffy, layout_timings) = inoda_core::layout::compute_layout_with_timings(
         &mut doc,
         LOGICAL_W as f32,
         LOGICAL_H as f32,
-        &mut font_system,
+        &mut font_system.borrow_mut(),
         &mut buffer_cache,
     );
 
+    let render_started = Instant::now();
     let mut backend = backend::SkiaBackend::new(
         LOGICAL_W as u32,
         LOGICAL_H as u32,
-        Rc::new(RefCell::new(font_system)),
+        font_system,
     );
     backend.fill_rect(
         0.0,
@@ -265,7 +336,80 @@ fn render_page(path: &str) -> Result<Pixmap, String> {
         0.0,
         &buffer_cache,
     );
-    Ok(backend.pixmap)
+    let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+    let glyph_stats = backend.glyph_cache_stats();
+    let stats = PageRenderStats {
+        parse,
+        dom_nodes: doc.nodes.len(),
+        font_init_ms,
+        layout_build_ms: layout_timings.build_ms,
+        layout_solver_ms: layout_timings.solver_ms,
+        shaping_ms: layout_timings.shaping_ms,
+        render_ms,
+        total_ms: pipeline_started.elapsed().as_secs_f64() * 1000.0,
+        glyph_requests: glyph_stats.requests,
+        glyph_cache_entries: glyph_stats.unique_glyphs,
+        glyph_cache_estimate_bytes: glyph_stats.estimate_bytes,
+    };
+    Ok((backend.pixmap, stats))
+}
+
+const PERF_STEADY_STATE_BUDGET: Duration = Duration::from_millis(2_000);
+
+fn run_perf(path: &str) -> Result<String, String> {
+    let font_init_started = Instant::now();
+    let shared_fonts = Rc::new(RefCell::new(fonts::bundled_font_system()));
+    let font_init_ms = font_init_started.elapsed().as_secs_f64() * 1000.0;
+
+    let (_warm_pixmap, mut warm_stats) = render_page_detailed(path, Some(shared_fonts.clone()))?;
+    warm_stats.font_init_ms = font_init_ms;
+    warm_stats.total_ms += font_init_ms;
+
+    // Each iteration is a complete parse/style/layout/draw execution with a
+    // fresh DOM, buffers, backend, and glyph cache. Only the immutable bundled
+    // font database is shared, so this measures warm-font steady state rather
+    // than charging font discovery to every iteration.
+    let steady_started = Instant::now();
+    let mut runs = 0_u64;
+    loop {
+        let (_pixmap, _) = render_page_detailed(path, Some(shared_fonts.clone()))?;
+        runs += 1;
+        if steady_started.elapsed() >= PERF_STEADY_STATE_BUDGET {
+            break;
+        }
+    }
+    let steady_elapsed = steady_started.elapsed();
+    let execs_per_sec = runs as f64 / steady_elapsed.as_secs_f64();
+    let steady_ms = steady_elapsed.as_secs_f64() * 1000.0;
+
+    Ok(format!(
+        concat!(
+            "{{\"bytes\":{},\"dom_nodes\":{},\"parse_ms\":{},\"style_ms\":{},",
+            "\"layout_ms\":{},\"layout_build_ms\":{},\"layout_solver_ms\":{},",
+            "\"shaping_ms\":{},\"render_ms\":{},\"read_ms\":{},\"font_init_ms\":{},",
+            "\"total_ms\":{},\"glyph_cache_estimate\":{},\"glyph_cache_entries\":{},",
+            "\"glyph_requests\":{},\"execs_per_sec\":{},\"steady_state_runs\":{},",
+            "\"steady_state_ms\":{},\"time_budget_ms\":2000}}\n"
+        ),
+        warm_stats.parse.source_bytes,
+        warm_stats.dom_nodes,
+        warm_stats.parse.parse_ms,
+        warm_stats.parse.style_ms,
+        warm_stats.layout_ms(),
+        warm_stats.layout_build_ms,
+        warm_stats.layout_solver_ms,
+        warm_stats.shaping_ms,
+        warm_stats.render_ms,
+        warm_stats.parse.read_ms,
+        warm_stats.font_init_ms,
+        warm_stats.total_ms,
+        warm_stats.glyph_cache_estimate_bytes,
+        warm_stats.glyph_cache_entries,
+        warm_stats.glyph_requests,
+        execs_per_sec,
+        runs,
+        steady_ms,
+    ))
 }
 
 /// Un-premultiply a pixmap pixel for presentation. The page canvas is filled
@@ -372,6 +516,7 @@ fn main() {
     //        inoda-desktop --dump-styles <file.html>            (task 0.8)
     //        inoda-desktop --dump-layout <file.html>            (task 0.9)
     //        inoda-desktop --golden <expected.png> <actual.png> (task 0.13)
+    //        inoda-desktop --perf <file.html>                   (task 0.16)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
@@ -408,6 +553,15 @@ fn main() {
                 );
                 print!("{}", inoda_core::layout::dump_layout(&document, &buffers));
             }
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
+    if args.len() == 2 && args[0] == "--perf" {
+        return match run_perf(&args[1]) {
+            Ok(json) => print!("{json}"),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
@@ -466,7 +620,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --golden <expected.png> <actual.png> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --golden <expected.png> <actual.png> | --perf <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };

@@ -86,7 +86,7 @@ To ensure high performance in embedded HMIs, the layout engine performs work con
 
 The Taffy measure closure invokes `buffer.set_size()` and counts `layout_runs()` during the solver loop. `TextMeasureContext` stores the last definite width and line count so repeated measure probes at the same width skip redundant `set_size` and counting. Final shaping at resolved widths is performed by `finalize_text_measurements`.
 
-`dump_layout()` is a read-only diagnostic that emits absolute node boxes and shaped text runs as JSON with the same node IDs as `dump_styles()`. Parent offsets match the renderer; each run includes its line box, baseline, and source text. Nodes without a Taffy result have `box: null`, and display-none nodes remain in the output (see `layout/dump.rs` tests).
+`dump_layout()` is a read-only diagnostic that emits absolute node boxes and shaped text runs as JSON with the same node IDs as `dump_styles()`. Parent offsets match the renderer; each run includes its line box, baseline, and source text. Nodes without a Taffy result have `box: null`, and display-none nodes remain in the output (see `layout/dump.rs` tests). `compute_layout_with_timings()` additionally reports buffer/tree build, Taffy solve, and final resolved-width shaping milliseconds; the existing `compute_layout()` API delegates to it unchanged.
 
 Layout properties are read from `computed` fields on each arena node.
 

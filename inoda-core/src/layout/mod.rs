@@ -65,17 +65,50 @@ const MEASURE_WIDTH_EPSILON: f32 = 1e-3;
 
 // TextMeasureContext moved to crate::dom
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LayoutTimings {
+    /// Buffer preparation, intrinsic shaping, and Taffy tree construction.
+    pub build_ms: f64,
+    /// Taffy constraint solving, including measure-closure shaping probes.
+    pub solver_ms: f64,
+    /// Final shaping at resolved node widths.
+    pub shaping_ms: f64,
+}
+
+impl LayoutTimings {
+    pub fn total_ms(self) -> f64 {
+        self.build_ms + self.solver_ms + self.shaping_ms
+    }
+}
+
 pub fn compute_layout(
     document: &mut crate::dom::Document,
-
     viewport_width: f32,
     viewport_height: f32,
     font_system: &mut FontSystem,
     buffer_cache: &mut HashMap<crate::dom::NodeId, Buffer>,
 ) -> taffy::NodeId {
+    compute_layout_with_timings(
+        document,
+        viewport_width,
+        viewport_height,
+        font_system,
+        buffer_cache,
+    )
+    .0
+}
+
+pub fn compute_layout_with_timings(
+    document: &mut crate::dom::Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    font_system: &mut FontSystem,
+    buffer_cache: &mut HashMap<crate::dom::NodeId, Buffer>,
+) -> (taffy::NodeId, LayoutTimings) {
     // Evict cached text buffers for nodes that have been removed from the DOM
     buffer_cache.retain(|node_id, _| document.nodes.contains(*node_id));
 
+    let build_started = std::time::Instant::now();
     prepare_text_buffers(document, document.root_id, font_system, buffer_cache);
 
     let root_font_size = document.root_font_size;
@@ -94,6 +127,9 @@ pub fn compute_layout(
         width: AvailableSpace::Definite(viewport_width),
         height: AvailableSpace::Definite(viewport_height),
     };
+
+    let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+    let solver_started = std::time::Instant::now();
 
     // Taffy's compute_layout_with_measure takes FnMut, so we can capture
     // &mut font_system and &mut buffer_cache directly — they are disjoint from
@@ -146,6 +182,9 @@ pub fn compute_layout(
     )
     .expect("compute_layout_with_measure failed — Taffy tree may be corrupted");
 
+    let solver_ms = solver_started.elapsed().as_secs_f64() * 1000.0;
+    let shaping_started = std::time::Instant::now();
+
     // We walk the tree one last time to enforce exact text heights for empty nodes
     finalize_text_measurements(
         &document.taffy_tree,
@@ -154,7 +193,15 @@ pub fn compute_layout(
         buffer_cache,
     );
 
-    root_taffy_node
+    let shaping_ms = shaping_started.elapsed().as_secs_f64() * 1000.0;
+    (
+        root_taffy_node,
+        LayoutTimings {
+            build_ms,
+            solver_ms,
+            shaping_ms,
+        },
+    )
 }
 
 /// Iterative pre-pass: creates `Buffer` objects for all text nodes in the DOM.

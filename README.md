@@ -33,6 +33,8 @@ For deterministic shaping, the shell starts with an empty font database and load
 
 `--golden <expected.png> <actual.png>` decodes two PNGs and requires identical dimensions and premultiplied pixels; drift prints a mismatch count and the first differing coordinate and exits non-zero. Committed baselines are `goldens/render-test.png` and `goldens/a2-hacker-news-item-thread.png`. The workflow in `.github/workflows/ci.yml` runs both crates' tests and regenerates/compares both images on Ubuntu and Windows. Update goldens only as a deliberate visual change, never to hide an unexplained regression.
 
+`--perf <file.html>` prints JSON with source/DOM counts, read/parse/style/layout/final-shaping/draw timings, glyph-cache counters, and `execs_per_sec`. Layout build includes intrinsic shaping and the solver includes its shaping probes; `shaping_ms` is the final resolved-width pass. The rate is measured over complete fresh-DOM parse/style/layout/draw runs for two seconds with only the bundled font database shared, so it is a warm-font pipeline rate rather than a frame-only rate. `glyph_cache_estimate` counts unique key/image records and raster payload bytes, excluding allocator and hash-capacity overhead.
+
 ## Current state
 
 HTML is tokenized via `html5gum` and built into an intrusive linked-list arena DOM (`generational_arena`); tree shape follows engine-local rules, not the full HTML parsing algorithm used in major browsers. Each node stores parent, child, and sibling pointers directly for O(1) traversal and mutation. Tag names for standard HTML elements are interned as `DefaultAtom`; custom element names use a heap-allocated `String` variant (`LocalName`) to avoid exhausting the global intern pool.

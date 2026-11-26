@@ -20,6 +20,9 @@
 //! diagnostics. It is iterative and reconstructs class and recognized inline
 //! style declarations from their dedicated storage. `dump_styles` emits the
 //! resolved element and text styles as JSON with stable node identifiers.
+//! `Document::estimate_memory_bytes` provides a portable estimate of arena
+//! capacity and owned DOM allocations; selector/atom/allocator internals are
+//! explicitly outside that estimate.
 
 use generational_arena::{Arena, Index};
 
@@ -616,6 +619,47 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Estimate document-owned DOM storage without platform APIs.
+    ///
+    /// Includes arena capacity, owned strings, attribute/declaration vectors,
+    /// the ID map, and deletion queue. Excludes the selector engine, atom
+    /// tables, and allocator overhead.
+    pub fn estimate_memory_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_sub(std::mem::size_of::<taffy::TaffyTree<TextMeasureContext>>())
+            + self.nodes.capacity() * (std::mem::size_of::<Node>() + std::mem::size_of::<u64>())
+            + self.id_map.capacity() * std::mem::size_of::<(String, NodeId)>()
+            + self.dead_nodes.capacity() * std::mem::size_of::<NodeId>();
+
+        for (_, node) in self.nodes.iter() {
+            match node {
+                Node::Element(element) => {
+                    bytes += element.attributes.capacity()
+                            * std::mem::size_of::<(String, String)>()
+                        + element.classes.capacity()
+                        + element.cached_inline_styles.as_ref().map_or(0, |declarations| {
+                            declarations.capacity()
+                                * std::mem::size_of::<(PropertyName, StyleValue)>()
+                        });
+                    if let LocalName::Custom(tag) = &element.tag_name {
+                        bytes += tag.capacity();
+                    }
+                    for (name, value) in &element.attributes {
+                        bytes += name.capacity() + value.capacity();
+                    }
+                }
+                Node::Text(text) => {
+                    bytes += text.text.capacity();
+                }
+                Node::Root(_) => {}
+            }
+        }
+        for id in self.id_map.keys() {
+            bytes += id.capacity();
+        }
+        bytes
     }
 
     pub fn add_node(&mut self, node: Node) -> NodeId {

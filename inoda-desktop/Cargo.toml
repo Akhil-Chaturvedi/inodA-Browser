@@ -8,3 +8,9 @@ minifb = "0.29"
 tiny-skia = { version = "0.12", features = ["png-format"] }
 cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash"] }
 inoda-core = { path = "../inoda-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

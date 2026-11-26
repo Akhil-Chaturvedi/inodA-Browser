@@ -47,6 +47,8 @@
 //! `dump_layout` serializes absolute node boxes and shaped text runs as JSON
 //! using the same parent-offset rule as the renderer. It does not mutate the
 //! document or buffers, and retains nodes whose layout result is unavailable.
+//! `estimate_taffy_bytes` approximates public tree/node records, contexts, and
+//! edges without depending on Taffy's private SlotMap or allocator internals.
 
 use std::collections::HashMap;
 
@@ -64,6 +66,40 @@ use taffy::{
 const MEASURE_WIDTH_EPSILON: f32 = 1e-3;
 
 // TextMeasureContext moved to crate::dom
+
+/// Approximate Taffy-owned storage using public record sizes.
+///
+/// Includes the tree, per-node style/two layouts/nine cache outputs/link
+/// records, text measure contexts, and known child edges. SlotMap capacity,
+/// allocator overhead, and grid/detail allocations are private and excluded.
+pub fn estimate_taffy_bytes(document: &crate::dom::Document) -> usize {
+    use crate::dom::Node;
+
+    let mut text_contexts = 0_usize;
+    let mut child_edges = 0_usize;
+    for (_, node) in document.nodes.iter() {
+        match node {
+            Node::Element(element) => child_edges += usize::from(element.parent.is_some()),
+            Node::Text(text) => {
+                text_contexts += 1;
+                child_edges += usize::from(text.parent.is_some());
+            }
+            Node::Root(_) => {}
+        }
+    }
+
+    let node_record = std::mem::size_of::<Style>()
+        + 2 * std::mem::size_of::<taffy::Layout>()
+        + 9 * std::mem::size_of::<taffy::LayoutOutput>()
+        + std::mem::size_of::<Vec<taffy::NodeId>>()
+        + 3 * std::mem::size_of::<taffy::NodeId>();
+    std::mem::size_of::<TaffyTree<crate::dom::TextMeasureContext>>()
+        + document.taffy_tree.total_node_count() * node_record
+        + text_contexts
+            * (std::mem::size_of::<crate::dom::TextMeasureContext>()
+                + std::mem::size_of::<taffy::NodeId>())
+        + child_edges * std::mem::size_of::<taffy::NodeId>()
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LayoutTimings {

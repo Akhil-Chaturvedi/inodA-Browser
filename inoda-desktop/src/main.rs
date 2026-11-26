@@ -28,9 +28,12 @@
 //! exactly and exits non-zero on dimension or pixel drift.
 //! `--perf <file.html>` (task 0.16) reports warm-run stage timings/counters and
 //! a two-second warm-font full-pipeline execution rate as JSON.
+//! `--mem <file.html>` (task 0.17) reports portable subsystem estimates and
+//! optional host current/peak working-set sizes as JSON.
 
 mod backend;
 mod fonts;
+mod memory;
 
 use cosmic_text::{Buffer, FontSystem};
 use inoda_core::render::RendererBackend;
@@ -230,6 +233,10 @@ struct PageRenderStats {
     glyph_requests: u64,
     glyph_cache_entries: u64,
     glyph_cache_estimate_bytes: usize,
+    dom_est_bytes: usize,
+    taffy_est_bytes: usize,
+    rss_bytes: Option<u64>,
+    peak_rss_bytes: Option<u64>,
 }
 
 impl PageRenderStats {
@@ -338,6 +345,7 @@ fn render_page_detailed(
     );
     let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
     let glyph_stats = backend.glyph_cache_stats();
+    let memory = memory::sample_process_memory();
     let stats = PageRenderStats {
         parse,
         dom_nodes: doc.nodes.len(),
@@ -350,6 +358,10 @@ fn render_page_detailed(
         glyph_requests: glyph_stats.requests,
         glyph_cache_entries: glyph_stats.unique_glyphs,
         glyph_cache_estimate_bytes: glyph_stats.estimate_bytes,
+        dom_est_bytes: doc.estimate_memory_bytes(),
+        taffy_est_bytes: inoda_core::layout::estimate_taffy_bytes(&doc),
+        rss_bytes: memory.rss_bytes,
+        peak_rss_bytes: memory.peak_rss_bytes,
     };
     Ok((backend.pixmap, stats))
 }
@@ -409,6 +421,32 @@ fn run_perf(path: &str) -> Result<String, String> {
         execs_per_sec,
         runs,
         steady_ms,
+    ))
+}
+
+fn run_mem(path: &str) -> Result<String, String> {
+    // Keep the rendered pixmap alive while reporting the sample taken at the
+    // end of the pipeline, when the DOM, text buffers, and backend were alive.
+    let (_pixmap, stats) = render_page_detailed(path, None)?;
+    let rss = stats
+        .rss_bytes
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let peak_rss = stats
+        .peak_rss_bytes
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    Ok(format!(
+        concat!(
+            "{{\"dom_est_bytes\":{},\"taffy_est_bytes\":{},\"glyph_cache_bytes\":{},",
+            "\"js_heap_bytes\":0,\"js_runtime_present\":false,\"rss_bytes\":{},",
+            "\"peak_rss_bytes\":{}}}\n"
+        ),
+        stats.dom_est_bytes,
+        stats.taffy_est_bytes,
+        stats.glyph_cache_estimate_bytes,
+        rss,
+        peak_rss,
     ))
 }
 
@@ -517,6 +555,7 @@ fn main() {
     //        inoda-desktop --dump-layout <file.html>            (task 0.9)
     //        inoda-desktop --golden <expected.png> <actual.png> (task 0.13)
     //        inoda-desktop --perf <file.html>                   (task 0.16)
+    //        inoda-desktop --mem <file.html>                    (task 0.17)
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
@@ -553,6 +592,15 @@ fn main() {
                 );
                 print!("{}", inoda_core::layout::dump_layout(&document, &buffers));
             }
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
+    if args.len() == 2 && args[0] == "--mem" {
+        return match run_mem(&args[1]) {
+            Ok(json) => print!("{json}"),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
@@ -620,7 +668,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --golden <expected.png> <actual.png> | --perf <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };

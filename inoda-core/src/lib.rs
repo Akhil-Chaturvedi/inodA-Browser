@@ -674,7 +674,24 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_estimates_track_owned_text_and_layout() {
+        let small = html::parse_html("<p>x</p>");
+        let large = html::parse_html(&format!("<p>{}</p>", "x".repeat(8_192)));
+        assert!(large.estimate_memory_bytes() >= small.estimate_memory_bytes() + 4_096);
+
+        let mut document = html::parse_html("<div><p>memory</p></div>");
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        layout::compute_layout(&mut document, 240.0, 320.0, &mut fonts, &mut buffers);
+        assert!(
+            layout::estimate_taffy_bytes(&document)
+                > std::mem::size_of::<taffy::TaffyTree<dom::TextMeasureContext>>()
+        );
+    }
+
+    #[test]
     fn test_taffy_capability_float_layout() {
+
         // Plan 3.5 integration point: Taffy 0.10+ implements float/clear inside its
         // block layout algorithm. The engine's CSS layer does not parse `float` yet;
         // this pins the solver capability that task will wire in.

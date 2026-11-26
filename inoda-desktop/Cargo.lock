@@ -452,6 +452,7 @@ dependencies = [
  "inoda-core",
  "minifb",
  "tiny-skia",
+ "windows-sys",
 ]
 
 [[package]]

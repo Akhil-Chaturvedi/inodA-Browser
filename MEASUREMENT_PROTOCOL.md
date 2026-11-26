@@ -34,7 +34,12 @@ For every fixture named by the `[MEASURE]` task:
    and a two-second warm-font full-pipeline execution rate. Record the JSON numbers
    under automatable facts rather than hand-estimating responsiveness.
 
-   Add memory and other acceptance commands as those instruments land.
+   `inoda-desktop --mem <fixture>/index.html` reports portable DOM/Taffy estimates,
+   glyph-cache bytes, zero JS heap while no runtime exists, and current/peak working
+   set on Windows (`null` elsewhere). Record estimates and RSS as separate quantities;
+   do not add them into a fictitious allocator-exact total.
+
+   Add other acceptance commands as those instruments land.
 3. Record automatable facts from tool output: DOM/text-node counts, layout dimensions,
    overflow and overlap checks, missing resources, script/image limitations, timing,
    memory, and panics. Do not convert an expected future capability into a pass.

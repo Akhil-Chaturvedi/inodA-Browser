@@ -25,6 +25,8 @@ pub mod js;
 
 pub mod layout;
 pub mod render;
+pub mod session;
+
 
 pub use js::JsEngineError;
 

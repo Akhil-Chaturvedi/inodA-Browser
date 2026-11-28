@@ -30,7 +30,8 @@ src/
   dom/mod.rs -- generational arena DOM: Document, Node, ElementData, TextData, ComputedStyle, TextComputedStyle
   dom/dump.rs -- iterative HTML and per-node computed-style JSON diagnostics
   html/mod.rs -- html5gum token loop, streams HTML into the arena
-  hal.rs -- versioned HostHal trait and validating Viewport value
+  hal.rs -- versioned HostHal/StorageHal traits and validating Viewport value
+  session.rs -- session snapshot data model and non-persistent MemoryStorage
   css/mod.rs -- CSS parser, specificity, cascade, inheritance, shorthand expansion
   layout/mod.rs -- arena DOM -> TaffyTree builder, text buffer pre-population, dimension parsing
   layout/dump.rs -- absolute node-box and shaped text-run JSON diagnostics
@@ -40,7 +41,11 @@ src/
 
 ### hal
 
-`HostHal` is the versioned host-facing engine contract (`HOST_HAL_API_VERSION = 1`). `Document` implements its `set_viewport(width, height)` transition: zero dimensions are rejected, changed dimensions update the private viewport and mark rendering dirty, and identical dimensions are no-ops. The host passes `document.viewport()` to the next layout. Tests in `hal.rs` cover validation, no-op behavior, and `100vw`/`50vh` at 240x320, 320x240, and back.
+`HostHal` is the versioned host-facing engine contract (`HOST_HAL_API_VERSION = 1`). `Document` implements its `set_viewport(width, height)` transition: zero dimensions are rejected, changed dimensions update the private viewport and mark rendering dirty, and identical dimensions are no-ops. The host passes `document.viewport()` to the next layout. Tests in `hal.rs` cover validation, no-op behavior, and `100vw`/`50vh` at 240x320, 320x240, and back. `StorageHal` is the separate typed session-storage contract (`STORAGE_HAL_API_VERSION = 1`) with `load_session` and `save_session`; it does not mandate a byte format.
+
+### session
+
+`SessionSnapshot` stores URL, x/y scroll offset, ordered form-control state, URL history, and optional media timestamp in seconds. `Session` stores tabs, the active-tab index, and the clean-exit marker; the data-model version is `SESSION_SCHEMA_VERSION = 1`. `MemoryStorage` implements `StorageHal` by cloning typed values and is covered by complete-round-trip and replacement tests. It is not persistent storage. Live capture, serialization, disk storage, and crash restore are not implemented; the clean-exit field does not imply that RESUME works.
 
 ### dom
 

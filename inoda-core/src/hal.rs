@@ -3,6 +3,8 @@
 //! `HostHal` is deliberately minimal so later host callbacks can be
 //! consolidated without an unversioned breaking change. The desktop and custom
 //! OS hosts call the same viewport transition implemented by `Document`.
+//! `StorageHal` is the separate versioned typed-session storage contract;
+//! Phase 0 does not prescribe serialization or persistence.
 
 pub const HOST_HAL_API_VERSION: u32 = 1;
 
@@ -60,6 +62,43 @@ impl HostHal for crate::dom::Document {
     fn set_viewport(&mut self, width: u32, height: u32) -> Result<(), ViewportError> {
         crate::dom::Document::set_viewport(self, width, height)
     }
+}
+
+pub const STORAGE_HAL_API_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageError {
+    pub message: String,
+}
+
+impl StorageError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// Versioned typed session storage implemented by the host.
+///
+/// Session values cross the trait without a mandated byte format. Persistent
+/// hosts may choose serialization later; Phase 0 supplies only this contract
+/// and the in-memory reference implementation.
+pub trait StorageHal {
+    fn api_version(&self) -> u32 {
+        STORAGE_HAL_API_VERSION
+    }
+
+    fn load_session(&self) -> Result<Option<crate::session::Session>, StorageError>;
+    fn save_session(&mut self, session: crate::session::Session) -> Result<(), StorageError>;
 }
 
 #[cfg(test)]

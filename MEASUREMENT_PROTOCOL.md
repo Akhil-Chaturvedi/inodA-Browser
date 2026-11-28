@@ -49,7 +49,8 @@ For every fixture named by the `[MEASURE]` task:
 5. When session restore is implemented, the owner performs the RESUME procedure: open at
    least two tabs, change scroll and form state, force-kill the process without a clean
    exit, relaunch, and inspect state before first paint. Before then, record
-   `not-run (session restore is plan 6.18)`, not `yes`.
+   `not-run (session restore is plan 6.18)`, not `yes`. Task 0.20 supplies only the
+   session data model and in-memory storage contract; it does not change this status.
 6. Commit one `measurement.txt` inside each measured fixture directory. Preserve earlier
    measurements as history in Git; do not silently rewrite a result to match current code.
 

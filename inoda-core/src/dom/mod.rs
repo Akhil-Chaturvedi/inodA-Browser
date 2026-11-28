@@ -22,7 +22,9 @@
 //! resolved element and text styles as JSON with stable node identifiers.
 //! `Document::estimate_memory_bytes` provides a portable estimate of arena
 //! capacity and owned DOM allocations; selector/atom/allocator internals are
-//! explicitly outside that estimate.
+//! explicitly outside that estimate. A private `Viewport` defaults to 240x320
+//! and changes only through the validating, dirty-marking setter used by the
+//! versioned `hal::HostHal` contract.
 
 use generational_arena::{Arena, Index};
 
@@ -72,6 +74,7 @@ pub struct Document {
     pub nodes: Arena<Node>,
     pub root_id: NodeId,
     pub root_font_size: f32,
+    viewport: crate::hal::Viewport,
     /// Persistent CSS parsed actively when `<style>` tags change.
     pub stylesheet: crate::css::StyleSheet,
     /// O(1) lookup map for `getElementById`.
@@ -606,6 +609,7 @@ impl Default for Document {
             nodes: arena,
             root_id,
             root_font_size: 16.0,
+            viewport: crate::hal::Viewport::default(),
             stylesheet: crate::css::StyleSheet::default(),
             id_map: std::collections::HashMap::new(),
             dead_nodes: Vec::new(),
@@ -619,6 +623,23 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn viewport(&self) -> crate::hal::Viewport {
+        self.viewport
+    }
+
+    pub fn set_viewport(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), crate::hal::ViewportError> {
+        let viewport = crate::hal::Viewport::new(width, height)?;
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.dirty = true;
+        }
+        Ok(())
     }
 
     /// Estimate document-owned DOM storage without platform APIs.

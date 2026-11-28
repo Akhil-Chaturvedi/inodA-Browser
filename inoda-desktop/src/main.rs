@@ -30,12 +30,16 @@
 //! a two-second warm-font full-pipeline execution rate as JSON.
 //! `--mem <file.html>` (task 0.17) reports portable subsystem estimates and
 //! optional host current/peak working-set sizes as JSON.
+//! `--viewport WxH --screenshot <file.html> <out.png>` and `--viewport WxH
+//! <file.html>` (task 0.19) exercise the versioned HostHal viewport contract.
+//! Interactive windows are resizable and re-run layout on logical-size changes.
 
 mod backend;
 mod fonts;
 mod memory;
 
 use cosmic_text::{Buffer, FontSystem};
+use inoda_core::hal::Viewport;
 use inoda_core::render::RendererBackend;
 use minifb::{Key, Window, WindowOptions};
 use std::cell::RefCell;
@@ -47,8 +51,6 @@ use tiny_skia::{Pixmap, PremultipliedColorU8};
 const LOGICAL_W: usize = 240;
 const LOGICAL_H: usize = 320;
 const SCALE: usize = 2;
-const WIN_W: usize = LOGICAL_W * SCALE;
-const WIN_H: usize = LOGICAL_H * SCALE;
 const FPS_TARGET: usize = 60;
 const LOADING_FRAMES: usize = 120;
 
@@ -291,12 +293,26 @@ fn render_page(path: &str) -> Result<Pixmap, String> {
     render_page_detailed(path, None).map(|(pixmap, _)| pixmap)
 }
 
+fn render_page_at_viewport(path: &str, viewport: Viewport) -> Result<Pixmap, String> {
+    render_page_detailed_with_viewport(path, None, viewport).map(|(pixmap, _)| pixmap)
+}
+
 fn render_page_detailed(
     path: &str,
     shared_fonts: Option<Rc<RefCell<FontSystem>>>,
 ) -> Result<(Pixmap, PageRenderStats), String> {
+    render_page_detailed_with_viewport(path, shared_fonts, Viewport::default())
+}
+
+fn render_page_detailed_with_viewport(
+    path: &str,
+    shared_fonts: Option<Rc<RefCell<FontSystem>>>,
+    viewport: Viewport,
+) -> Result<(Pixmap, PageRenderStats), String> {
     let pipeline_started = Instant::now();
     let (mut doc, parse) = parse_styled_document_with_stats(path)?;
+    inoda_core::hal::HostHal::set_viewport(&mut doc, viewport.width, viewport.height)
+        .map_err(|error| format!("could not set viewport: {error}"))?;
 
     let font_init_started = Instant::now();
     let (font_system, font_init_ms) = match shared_fonts {
@@ -309,23 +325,23 @@ fn render_page_detailed(
     let mut buffer_cache: HashMap<inoda_core::dom::NodeId, Buffer> = HashMap::new();
     let (root_taffy, layout_timings) = inoda_core::layout::compute_layout_with_timings(
         &mut doc,
-        LOGICAL_W as f32,
-        LOGICAL_H as f32,
+        viewport.width as f32,
+        viewport.height as f32,
         &mut font_system.borrow_mut(),
         &mut buffer_cache,
     );
 
     let render_started = Instant::now();
     let mut backend = backend::SkiaBackend::new(
-        LOGICAL_W as u32,
-        LOGICAL_H as u32,
+        viewport.width,
+        viewport.height,
         font_system,
     );
     backend.fill_rect(
         0.0,
         0.0,
-        LOGICAL_W as f32,
-        LOGICAL_H as f32,
+        viewport.width as f32,
+        viewport.height as f32,
         inoda_core::render::Color {
             r: 0xFF,
             g: 0xFF,
@@ -364,6 +380,28 @@ fn render_page_detailed(
         peak_rss_bytes: memory.peak_rss_bytes,
     };
     Ok((backend.pixmap, stats))
+}
+
+fn parse_viewport(value: &str) -> Result<Viewport, String> {
+    let separator = value
+        .find(|character| character == 'x' || character == 'X')
+        .ok_or_else(|| format!("invalid viewport {value:?}; expected WIDTHxHEIGHT"))?;
+    let (width, remainder) = value.split_at(separator);
+    let height = &remainder[1..];
+    let width = width
+        .parse::<u32>()
+        .map_err(|_| format!("invalid viewport width in {value:?}"))?;
+    let height = height
+        .parse::<u32>()
+        .map_err(|_| format!("invalid viewport height in {value:?}"))?;
+    Viewport::new(width, height).map_err(|error| error.to_string())
+}
+
+fn save_screenshot(pixmap: &Pixmap, output: &str) -> Result<(), String> {
+    let bytes = pixmap
+        .encode_png()
+        .map_err(|error| format!("screenshot encode failed: {error:?}"))?;
+    std::fs::write(output, bytes).map_err(|error| format!("screenshot write failed: {error}"))
 }
 
 const PERF_STEADY_STATE_BUDGET: Duration = Duration::from_millis(2_000);
@@ -465,16 +503,60 @@ fn unpremultiply(p: PremultipliedColorU8) -> (u8, u8, u8) {
     }
 }
 
-/// Blit the 240x320 logical page framebuffer at 2x into the window buffer.
-fn blit_page_2x(pixmap: &Pixmap, buf: &mut [u32]) {
+/// Blit the logical page framebuffer at 2x into the current window buffer.
+fn blit_page_2x(pixmap: &Pixmap, buf: &mut [u32], buffer_width: usize) {
+    if buffer_width == 0 {
+        return;
+    }
+    let buffer_height = buf.len() / buffer_width;
+    let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
     let pixels = pixmap.pixels();
-    for ly in 0..LOGICAL_H {
-        for lx in 0..LOGICAL_W {
-            let (r, g, b) = unpremultiply(pixels[ly * LOGICAL_W + lx]);
-            let c = 0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    for ly in 0..height {
+        for lx in 0..width {
+            let (r, g, b) = unpremultiply(pixels[ly * width + lx]);
+            let color = 0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
             for oy in 0..SCALE {
-                let row_start = (ly * SCALE + oy) * WIN_W + lx * SCALE;
-                buf[row_start..row_start + SCALE].fill(c);
+                let dy = ly * SCALE + oy;
+                if dy >= buffer_height {
+                    continue;
+                }
+                for ox in 0..SCALE {
+                    let dx = lx * SCALE + ox;
+                    if dx < buffer_width {
+                        buf[dy * buffer_width + dx] = color;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn blit_pixels_2x(
+    source: &[u32],
+    source_width: usize,
+    source_height: usize,
+    destination: &mut [u32],
+    destination_width: usize,
+) {
+    if destination_width == 0 {
+        return;
+    }
+    let destination_height = destination.len() / destination_width;
+    for ly in 0..source_height {
+        for lx in 0..source_width {
+            let color = source[ly * source_width + lx];
+            for oy in 0..SCALE {
+                let dy = ly * SCALE + oy;
+                if dy >= destination_height {
+                    continue;
+                }
+                for ox in 0..SCALE {
+                    let dx = lx * SCALE + ox;
+                    if dx < destination_width {
+                        destination[dy * destination_width + dx] = color;
+                    }
+                }
             }
         }
     }
@@ -486,30 +568,81 @@ enum Screen {
     /// A file was requested but could not be loaded: the offline chrome is
     /// the shell-level error page (task 0.4), shown immediately.
     LoadError,
-    /// A rendered page (task 0.6).
-    Page(Pixmap),
+    /// A rendered page plus its source, so a resize can re-run the pipeline.
+    Page {
+        path: String,
+        pixmap: Pixmap,
+        viewport: Viewport,
+    },
 }
 
-fn run_window(screen: Screen) {
-    let mut window = Window::new("inoda", WIN_W, WIN_H, WindowOptions::default())
+fn load_page_screen(path: &str, viewport: Viewport) -> Screen {
+    match render_page_at_viewport(path, viewport) {
+        Ok(pixmap) => Screen::Page {
+            path: path.to_string(),
+            pixmap,
+            viewport,
+        },
+        Err(error) => {
+            eprintln!("inoda-desktop: {error}");
+            Screen::LoadError
+        }
+    }
+}
+
+fn run_window(mut screen: Screen) {
+    let initial_viewport = match &screen {
+        Screen::Page { viewport, .. } => *viewport,
+        _ => Viewport::default(),
+    };
+    let initial_width = initial_viewport.width as usize * SCALE;
+    let initial_height = initial_viewport.height as usize * SCALE;
+    let options = WindowOptions {
+        resize: true,
+        ..WindowOptions::default()
+    };
+    let mut window = Window::new("inoda", initial_width, initial_height, options)
         .expect("failed to open window");
     window.set_target_fps(FPS_TARGET);
 
-    let mut buf = vec![0u32; WIN_W * WIN_H];
+    let mut window_size = (initial_width, initial_height);
+    let mut buf = vec![0u32; initial_width * initial_height];
     let mut logical = vec![0u32; LOGICAL_W * LOGICAL_H];
-    let mut state = match screen {
-        Screen::Page(pixmap) => {
-            // Static page: the engine pipeline has no re-render triggers yet
-            // (no JS, no input, no scrolling in Phase 0), so the pixmap is
-            // presented as-is every frame.
-            blit_page_2x(&pixmap, &mut buf);
-            None
-        }
+    let mut state = match &screen {
+        Screen::Page { .. } => None,
         Screen::Skeleton => Some(ShellState::Loading { frames: 0 }),
         Screen::LoadError => Some(ShellState::Offline),
     };
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
+        let current_size = window.get_size();
+        if current_size != window_size {
+            window_size = current_size;
+            buf.resize(current_size.0 * current_size.1, 0);
+            buf.fill(0);
+            if let Screen::Page {
+                path,
+                pixmap,
+                viewport,
+            } = &mut screen
+            {
+                let next = Viewport::new(
+                    (current_size.0 / SCALE).max(1) as u32,
+                    (current_size.1 / SCALE).max(1) as u32,
+                )
+                .expect("clamped window viewport is nonzero");
+                if next != *viewport {
+                    match render_page_at_viewport(path, next) {
+                        Ok(rendered) => {
+                            *pixmap = rendered;
+                            *viewport = next;
+                        }
+                        Err(error) => eprintln!("viewport re-render failed: {error}"),
+                    }
+                }
+            }
+        }
+
         if let Some(shell) = &mut state {
             logical.fill(COL_BG);
             match shell {
@@ -522,27 +655,22 @@ fn run_window(screen: Screen) {
                 }
                 ShellState::Offline => draw_offline(&mut logical),
             }
-
-            // Blit the 240x320 logical chrome framebuffer at 2x into the
-            // window buffer.
-            for ly in 0..LOGICAL_H {
-                let src = &logical[ly * LOGICAL_W..(ly + 1) * LOGICAL_W];
-                for lx in 0..LOGICAL_W {
-                    let c = src[lx];
-                    let dx = lx * SCALE;
-                    let dy = ly * SCALE;
-                    for oy in 0..SCALE {
-                        let row =
-                            &mut buf[(dy + oy) * WIN_W + dx..(dy + oy) * WIN_W + dx + SCALE];
-                        row.fill(c);
-                    }
-                }
-            }
+            blit_pixels_2x(
+                &logical,
+                LOGICAL_W,
+                LOGICAL_H,
+                &mut buf,
+                window_size.0,
+            );
+        } else if let Screen::Page { pixmap, .. } = &screen {
+            blit_page_2x(pixmap, &mut buf, window_size.0);
         }
 
-        window
-            .update_with_buffer(&buf, WIN_W, WIN_H)
-            .expect("failed to present frame");
+        if window_size.0 != 0 && window_size.1 != 0 {
+            window
+                .update_with_buffer(&buf, window_size.0, window_size.1)
+                .expect("failed to present frame");
+        }
     }
 }
 
@@ -556,6 +684,7 @@ fn main() {
     //        inoda-desktop --golden <expected.png> <actual.png> (task 0.13)
     //        inoda-desktop --perf <file.html>                   (task 0.16)
     //        inoda-desktop --mem <file.html>                    (task 0.17)
+    //        inoda-desktop --viewport <WxH> [--screenshot] <file.html> [<out.png>]
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
@@ -583,10 +712,11 @@ fn main() {
             Ok(mut document) => {
                 let mut font_system = fonts::bundled_font_system();
                 let mut buffers = HashMap::new();
+                let viewport = document.viewport();
                 inoda_core::layout::compute_layout(
                     &mut document,
-                    LOGICAL_W as f32,
-                    LOGICAL_H as f32,
+                    viewport.width as f32,
+                    viewport.height as f32,
                     &mut font_system,
                     &mut buffers,
                 );
@@ -634,44 +764,71 @@ fn main() {
             }
         };
     }
-    if args.len() == 3 && args[0] == "--screenshot" {
-        // Task 0.10: headless pipeline run — render the file and encode the
-        // 240x320 canvas to PNG without opening a window.
-        return match render_page(&args[1]) {
-            Ok(pixmap) => match pixmap.encode_png() {
-                Ok(bytes) => match std::fs::write(&args[2], &bytes) {
-                    Ok(()) => println!("wrote {}", args[2]),
-                    Err(e) => {
-                        eprintln!("screenshot write failed: {e}");
-                        std::process::exit(1);
-                    }
-                },
-                Err(e) => {
-                    eprintln!("screenshot encode failed: {e:?}");
-                    std::process::exit(1);
-                }
-            },
-            Err(e) => {
-                eprintln!("inoda-desktop: {e}");
+    if args.len() == 5 && args[0] == "--viewport" && args[2] == "--screenshot" {
+        let viewport = match parse_viewport(&args[1]) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(2);
+            }
+        };
+        return match render_page_at_viewport(&args[3], viewport)
+            .and_then(|pixmap| save_screenshot(&pixmap, &args[4]))
+        {
+            Ok(()) => println!("wrote {}", args[4]),
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
             }
         };
     }
+    if args.len() == 3 && args[0] == "--screenshot" {
+        // Task 0.10: headless pipeline run at the default 240x320 viewport.
+        return match render_page(&args[1]).and_then(|pixmap| save_screenshot(&pixmap, &args[2])) {
+            Ok(()) => println!("wrote {}", args[2]),
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
+    if args.len() == 3 && args[0] == "--viewport" {
+        let viewport = match parse_viewport(&args[1]) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(2);
+            }
+        };
+        run_window(load_page_screen(&args[2], viewport));
+        return;
+    }
 
     let screen = match args.as_slice() {
         [] => Screen::Skeleton,
-        [file] => match render_page(file) {
-            Ok(pixmap) => Screen::Page(pixmap),
-            Err(e) => {
-                eprintln!("inoda-desktop: {e}");
-                Screen::LoadError
-            }
-        },
+        [file] => load_page_screen(file, Viewport::default()),
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --viewport <WxH> [--screenshot] <file.html> [<out.png>] | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };
 
     run_window(screen);
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::parse_viewport;
+
+    #[test]
+    fn viewport_argument_accepts_presets_and_rejects_invalid_sizes() {
+        let portrait = parse_viewport("240x320").expect("portrait");
+        assert_eq!((portrait.width, portrait.height), (240, 320));
+        let landscape = parse_viewport("320X240").expect("landscape");
+        assert_eq!((landscape.width, landscape.height), (320, 240));
+        assert!(parse_viewport("320").is_err());
+        assert!(parse_viewport("0x320").is_err());
+        assert!(parse_viewport("320x0").is_err());
+        assert!(parse_viewport("widexhigh").is_err());
+    }
 }

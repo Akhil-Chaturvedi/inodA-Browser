@@ -30,12 +30,17 @@ src/
   dom/mod.rs -- generational arena DOM: Document, Node, ElementData, TextData, ComputedStyle, TextComputedStyle
   dom/dump.rs -- iterative HTML and per-node computed-style JSON diagnostics
   html/mod.rs -- html5gum token loop, streams HTML into the arena
+  hal.rs -- versioned HostHal trait and validating Viewport value
   css/mod.rs -- CSS parser, specificity, cascade, inheritance, shorthand expansion
   layout/mod.rs -- arena DOM -> TaffyTree builder, text buffer pre-population, dimension parsing
   layout/dump.rs -- absolute node-box and shaped text-run JSON diagnostics
   render/mod.rs -- Taffy layout + arena DOM -> renderer backend draw calls
   js/mod.rs -- QuickJS runtime with document.*, console.*, cooperative timers
 ```
+
+### hal
+
+`HostHal` is the versioned host-facing engine contract (`HOST_HAL_API_VERSION = 1`). `Document` implements its `set_viewport(width, height)` transition: zero dimensions are rejected, changed dimensions update the private viewport and mark rendering dirty, and identical dimensions are no-ops. The host passes `document.viewport()` to the next layout. Tests in `hal.rs` cover validation, no-op behavior, and `100vw`/`50vh` at 240x320, 320x240, and back.
 
 ### dom
 
@@ -49,6 +54,7 @@ Attribute keys and values are stored as `String`. To prevent OOM attacks from un
 
 `Document` fields:
 - `nodes: Arena<Node>` -- the arena
+- `viewport: Viewport` (private) -- defaults to 240x320 and changes through `set_viewport`/`HostHal`
 - `stylesheet: StyleSheet` -- persistent, merged in-place as `<style>` tags are parsed
 - `id_map: HashMap<String, NodeId>` -- O(1) `getElementById` lookup
 - `styles_dirty: bool` -- tracks if `<style>` tags were added or removed, triggering a clean stylesheet rebuild. Individual nodes also bear `styles_dirty` markers to skip cascade matching on unchanged subtrees.

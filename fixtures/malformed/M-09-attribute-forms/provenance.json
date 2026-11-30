@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-11-30",
+    "method":  "hand-authored",
+    "cohort":  "malformed",
+    "spec":  "https://html.spec.whatwg.org/multipage/tokenizer.html#attribute-name-state (name lowercasing; duplicate attributes keep first; unquoted values; named entity in attribute)",
+    "index_sha256":  "c5ecb1bca9f0416cef8b1475d24dad90cae6155181258b3934deae86b33c082d",
+    "files":  [
+
+              ],
+    "notes":  "Deliberately broken HTML per implementation-plan task 1.3; engine unit tests assert the spec-plausible tree outcome, and the file seeds the fuzz_parse_html corpus."
+}

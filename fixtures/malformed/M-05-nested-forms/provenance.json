@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-11-30",
+    "method":  "hand-authored",
+    "cohort":  "malformed",
+    "spec":  "https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody (form element pointer: nested form start tag ignored)",
+    "index_sha256":  "f683eaed735ed5c20fd7b92106f72de1f2f221bf23d2d6a8e6a4bcf4bccd13dd",
+    "files":  [
+
+              ],
+    "notes":  "Deliberately broken HTML per implementation-plan task 1.3; engine unit tests assert the spec-plausible tree outcome, and the file seeds the fuzz_parse_html corpus."
+}

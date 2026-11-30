@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-11-30",
+    "method":  "hand-authored",
+    "cohort":  "malformed",
+    "spec":  "https://html.spec.whatwg.org/multipage/parsing.html#appropriate-place-for-inserting-a-node (foster parenting)",
+    "index_sha256":  "556826a5bbd58c3b3ff2bfec5130275fcbfc4206881d61f94a467fd3c9150b48",
+    "files":  [
+
+              ],
+    "notes":  "Deliberately broken HTML per implementation-plan task 1.3; engine unit tests assert the spec-plausible tree outcome, and the file seeds the fuzz_parse_html corpus."
+}

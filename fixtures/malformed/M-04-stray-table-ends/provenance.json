@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-11-30",
+    "method":  "hand-authored",
+    "cohort":  "malformed",
+    "spec":  "https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intable (stray end tags parse-error and are ignored)",
+    "index_sha256":  "a766f5daef901fc277046e78b6d673bafc078a2a5e4b6c9c9e0867bdc3a32a7b",
+    "files":  [
+
+              ],
+    "notes":  "Deliberately broken HTML per implementation-plan task 1.3; engine unit tests assert the spec-plausible tree outcome, and the file seeds the fuzz_parse_html corpus."
+}

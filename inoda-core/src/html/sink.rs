@@ -660,3 +660,306 @@ mod tests {
         }
     }
 }
+
+/// Task-1.3 malformed-HTML corpus: each fixture in fixtures/malformed/ gets a
+/// unit test asserting its spec-plausible tree outcome, and the whole corpus
+/// must dump panic-free. The same files seed the fuzz_parse_html corpus.
+#[cfg(test)]
+mod malformed_corpus {
+    use crate::dom::{dump_dom, Node};
+    use crate::html::parse_html;
+    use std::path::Path;
+
+    fn fixture_source(slug: &str) -> String {
+        let path = Path::new("../fixtures/malformed")
+            .join(slug)
+            .join("index.html");
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("fixture {slug}: {e}"))
+    }
+
+    fn children_of_kind(
+        doc: &crate::dom::Document,
+        id: crate::dom::NodeId,
+    ) -> Vec<crate::dom::NodeId> {
+        let mut out = Vec::new();
+        let mut child = doc.first_child_of(id);
+        while let Some(c) = child {
+            out.push(c);
+            child = doc.next_sibling_of(c);
+        }
+        out
+    }
+
+    fn element_by_tag(doc: &crate::dom::Document, tag: &str) -> Option<crate::dom::NodeId> {
+        doc.nodes.iter().find_map(|(id, node)| {
+            if let Node::Element(data) = node {
+                if &*data.tag_name == tag {
+                    return Some(id);
+                }
+            }
+            None
+        })
+    }
+
+    fn text_of(doc: &crate::dom::Document, id: crate::dom::NodeId) -> String {
+        let mut out = String::new();
+        let mut child = doc.first_child_of(id);
+        while let Some(c) = child {
+            if let Some(Node::Text(t)) = doc.nodes.get(c) {
+                out.push_str(&t.text);
+            }
+            child = doc.next_sibling_of(c);
+        }
+        out
+    }
+
+    fn body_of(doc: &crate::dom::Document) -> crate::dom::NodeId {
+        element_by_tag(doc, "body").expect("implied body")
+    }
+
+    fn children_with_tag<'a>(
+        doc: &'a crate::dom::Document,
+        id: crate::dom::NodeId,
+        tag: &str,
+    ) -> Vec<crate::dom::NodeId> {
+        children_of_kind(doc, id)
+            .into_iter()
+            .filter(|c| matches!(doc.nodes.get(*c), Some(Node::Element(d)) if &*d.tag_name == tag))
+            .collect()
+    }
+
+    #[test]
+    fn m01_implied_p_li() {
+        let doc = parse_html(&fixture_source("M-01-implied-p-li"));
+        let ul = element_by_tag(&doc, "ul").expect("ul");
+        let lis = children_with_tag(&doc, ul, "li");
+        assert_eq!(lis.len(), 2, "implied </li> closes the previous li");
+        assert_eq!(text_of(&doc, lis[0]), "a");
+        assert_eq!(text_of(&doc, lis[1]), "b");
+        let ps = children_with_tag(&doc, body_of(&doc), "p");
+        assert_eq!(ps.len(), 2, "implied </p> closes the previous p");
+        // The fixture file's trailing newline becomes the last text run.
+        assert_eq!(text_of(&doc, ps[0]), "one");
+        assert_eq!(text_of(&doc, ps[1]).trim_end(), "two");
+    }
+
+    #[test]
+    fn m02_foster_parenting() {
+        let doc = parse_html(&fixture_source("M-02-foster-parenting"));
+        let dump = dump_dom(&doc);
+        let b_pos = dump.find("<b>").expect("foster-parented b");
+        let table_pos = dump.find("<table>").expect("table");
+        assert!(b_pos < table_pos, "foster-parented content must precede the table:\n{dump}");
+        let div = element_by_tag(&doc, "div").expect("div");
+        let direct: Vec<String> = children_of_kind(&doc, div)
+            .into_iter()
+            .map(|c| match doc.nodes.get(c) {
+                Some(Node::Element(d)) => d.tag_name.to_string(),
+                Some(Node::Text(t)) => format!("#text({})", t.text),
+                _ => panic!("unexpected node"),
+            })
+            .collect();
+        assert!(
+            direct.iter().any(|t| t == "b"),
+            "b must be a direct child of div (before table): {direct:?}"
+        );
+        let td = element_by_tag(&doc, "td").expect("td");
+        assert_eq!(text_of(&doc, td), "cell");
+    }
+
+    #[test]
+    fn m03_adoption_agency() {
+        let doc = parse_html(&fixture_source("M-03-adoption-agency"));
+        let dump = dump_dom(&doc);
+        let expected = "    <b>\n      1\n    </b>\n    <p>\n      <b>\n        2\n      </b>\n      3\n    </p>";
+        assert!(
+            dump.contains(expected),
+            "adoption agency must reparent misnested formatting.\nExpected:\n{expected}\nActual:\n{dump}"
+        );
+    }
+
+    #[test]
+    fn m04_stray_table_ends() {
+        let doc = parse_html(&fixture_source("M-04-stray-table-ends"));
+        let tds = doc
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Element(d) if &*d.tag_name == "td"))
+            .count();
+        assert_eq!(tds, 1, "stray </td></tr> must not create cells");
+        let body = body_of(&doc);
+        let tags: Vec<String> = children_of_kind(&doc, body)
+            .into_iter()
+            .map(|c| match doc.nodes.get(c) {
+                Some(Node::Element(d)) => d.tag_name.to_string(),
+                Some(Node::Text(t)) => format!("#text({})", t.text),
+                _ => panic!("unexpected node"),
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            vec!["table".to_string(), "p".to_string()],
+            "stray end tags are ignored; p stays a body sibling: {tags:?}"
+        );
+        let p = children_with_tag(&doc, body, "p")[0];
+        assert_eq!(text_of(&doc, p).trim_end(), "after");
+    }
+
+    #[test]
+    fn m05_nested_forms() {
+        let doc = parse_html(&fixture_source("M-05-nested-forms"));
+        let forms = doc
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Element(d) if &*d.tag_name == "form"))
+            .count();
+        assert_eq!(forms, 1, "a nested <form> start tag is ignored");
+        assert!(
+            doc.id_map.contains_key("outer"),
+            "outer form exists"
+        );
+        assert!(
+            !doc.id_map.contains_key("inner"),
+            "ignored nested form must not enter the id map"
+        );
+        let inputs = doc
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Element(d) if &*d.tag_name == "input"))
+            .count();
+        assert_eq!(inputs, 2, "both inputs parse inside the outer form");
+    }
+
+    #[test]
+    fn m06_script_rawtext_trap() {
+        let doc = parse_html(&fixture_source("M-06-script-rawtext-trap"));
+        let script = element_by_tag(&doc, "script").expect("script");
+        let expected = "var s = \"</scripty>\"; var t = 1 < 2;";
+        assert_eq!(
+            text_of(&doc, script),
+            expected,
+            "</scripty> must not end the script data state"
+        );
+        let body = body_of(&doc);
+        let ps = children_with_tag(&doc, body, "p");
+        assert_eq!(ps.len(), 1, "p after </script> is a body sibling");
+        assert_eq!(text_of(&doc, ps[0]), "ok");
+    }
+
+    #[test]
+    fn m07_comment_end_bang() {
+        let doc = parse_html(&fixture_source("M-07-comment-end-bang"));
+        let dump = dump_dom(&doc);
+        assert!(dump.contains("<!--a -- b-->"), "--!> ends the comment:\n{dump}");
+        assert!(
+            dump.contains("<!--unterminated\n-->"),
+            "EOF in comment emits the comment data:\n{dump}"
+        );
+        let body = body_of(&doc);
+        let ps = children_with_tag(&doc, body, "p");
+        assert_eq!(ps.len(), 1);
+        assert_eq!(text_of(&doc, ps[0]), "c");
+    }
+
+    #[test]
+    fn m08_legacy_bogus_doctypes() {
+        let doc = parse_html(&fixture_source("M-08-legacy-bogus-doctypes"));
+        let doctypes: Vec<&crate::dom::DoctypeData> = doc
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| match n {
+                Node::Doctype(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(doctypes.len(), 1, "only the initial-mode DOCTYPE is stored");
+        assert_eq!(doctypes[0].name.as_deref(), Some("html"));
+        assert_eq!(doctypes[0].public_id.as_deref(), Some("-//W3C//DTD HTML 4.01//EN"));
+        assert_eq!(
+            doctypes[0].system_id.as_deref(),
+            Some("http://www.w3.org/TR/html4/strict.dtd")
+        );
+        let p = element_by_tag(&doc, "p").expect("p");
+        assert_eq!(text_of(&doc, p), "x");
+    }
+
+    #[test]
+    fn m09_attribute_forms() {
+        let doc = parse_html(&fixture_source("M-09-attribute-forms"));
+        let div = doc.first_child_of(body_of(&doc)).expect("div");
+        let attrs = match doc.nodes.get(div) {
+            Some(Node::Element(d)) => d.attributes.clone(),
+            _ => panic!("expected element"),
+        };
+        let get = |k: &str| {
+            attrs
+                .iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("id"), Some("One"), "attribute names lowercase; first duplicate wins");
+        assert_eq!(get("dup1"), None, "duplicate id attribute ignored");
+        assert_eq!(get("dup2"), None, "duplicate id attribute ignored");
+        assert_eq!(get("data-n"), Some("5"), "unquoted value parses");
+        assert_eq!(get("data-x"), Some("unq"), "unquoted value parses");
+        assert_eq!(get("hidden"), Some(""), "boolean attribute has empty value");
+        assert_eq!(
+            doc.id_map.get("One"),
+            Some(&div),
+            "decoded first id indexes the element"
+        );
+        match doc.nodes.get(div) {
+            Some(Node::Element(d)) => assert_eq!(d.classes, "a b", "CLASS maps to the class field"),
+            _ => unreachable!(),
+        }
+        let a = element_by_tag(&doc, "a").expect("a");
+        match doc.nodes.get(a) {
+            Some(Node::Element(d)) => assert_eq!(
+                d.attributes.iter().find(|(k, _)| k == "href").map(|(_, v)| v.as_str()),
+                Some("?a=1&b=2"),
+                "named entity decodes in attribute values"
+            ),
+            _ => panic!("expected element"),
+        }
+    }
+
+    #[test]
+    fn m10_nul_controls() {
+        let doc = parse_html(&fixture_source("M-10-nul-controls"));
+        let ps = children_with_tag(&doc, body_of(&doc), "p");
+        assert_eq!(ps.len(), 3);
+        assert_eq!(
+            text_of(&doc, ps[0]),
+            "a\u{FFFD}b",
+            "NUL character reference becomes U+FFFD in text"
+        );
+        match doc.nodes.get(ps[1]) {
+            Some(Node::Element(d)) => assert_eq!(
+                d.attributes.iter().find(|(k, _)| k == "title").map(|(_, v)| v.as_str()),
+                Some("x\u{FFFD}y"),
+                "NUL in attribute values becomes U+FFFD"
+            ),
+            _ => panic!("expected element"),
+        }
+        assert_eq!(
+            text_of(&doc, ps[2]),
+            "c\u{1}d",
+            "C0 control reference emits the control character"
+        );
+    }
+
+    #[test]
+    fn malformed_corpus_dumps_panic_free() {
+        for entry in std::fs::read_dir("../fixtures/malformed").expect("malformed dir") {
+            let entry = entry.expect("dir entry");
+            let index = entry.path().join("index.html");
+            if !index.is_file() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&index).expect("read index.html");
+            let doc = parse_html(&source);
+            let dump = dump_dom(&doc);
+            assert!(!dump.is_empty(), "{}: dump must not be empty", entry.file_name().to_string_lossy());
+        }
+    }
+}

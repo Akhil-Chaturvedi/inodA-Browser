@@ -33,7 +33,10 @@ fixtures/
 
 Fixture names: `<cohort-number>-<site>-<slug>`, all lowercase, hyphen-separated.
 The cohort prefix on the directory name is redundant with the parent directory but
-keeps individual files self-describing in tool output.
+keeps individual files self-describing in tool output. Malformed fixtures (plan
+task 1.3) use `M-<NN>-<slug>` directories with `index.html` plus `provenance.json`;
+they are hand-authored, not captured, so the acquisition rules below do not apply
+to them.
 
 ## Acquisition
 
@@ -108,6 +111,40 @@ both slots because its server-rendered thread and feed pages exercise the same s
 HTML/text-flow technology. Revisit the substitution only if anonymous old-Reddit access
 returns. Cohort-C captures are static snapshots; runtime-JavaScript-built DOM is absent
 by construction, with an owner SingleFile recapture optional after plan task 1.9b.
+
+## Malformed corpus
+
+`fixtures/malformed/` holds 10 hand-authored, spec-derived adversarial fixtures
+(plan task 1.3). Each targets one tree-construction or tokenizer behavior with a
+spec-plausible outcome: implied end tags for `p`/`li`, table foster parenting, the
+adoption agency for misnested formatting, stray `</td>`/`</tr>`, nested forms, a
+raw-text `</scripty>` trap, `--!>` comment ends plus an unterminated comment, a
+legacy public/system doctype followed by a bogus doctype, attribute forms
+(lowercased names, unquoted values, boolean attributes, first-wins duplicates,
+entity decoding), and NUL/C0 control references.
+
+Provenance follows the schema above with `"method": "hand-authored"`, an empty
+`files[]`, and a `spec` field naming the WHATWG section the fixture derives from.
+
+Every fixture carries an engine unit test (`html::sink::malformed_corpus`)
+asserting its spec-plausible tree outcome and a panic-free `--dump-dom` pass,
+and each file seeds the `fuzz_parse_html` corpus (`inoda-core/fuzz/corpus/
+fuzz_parse_html/mNN-<slug>.html`). Extend this corpus only with new
+spec-derived cases plus their tests; never edit a fixture to make a result
+improve.
+
+| Fixture | Behavior | Spec section |
+|---|---|---|
+| M-01-implied-p-li | implied `</li>`/`</p>` | parsing-main-inbody |
+| M-02-foster-parenting | foster parenting before `<table>` | appropriate-place-for-inserting-a-node |
+| M-03-adoption-agency | misnested formatting reparenting | adoption-agency-algorithm |
+| M-04-stray-table-ends | stray `</td></tr>` ignored | parsing-main-intable |
+| M-05-nested-forms | nested `<form>` start tag ignored | parsing-main-inbody (form element pointer) |
+| M-06-script-rawtext-trap | `</scripty>` does not end script data | script-data-state |
+| M-07-comment-end-bang | `--!>` comment end; EOF in comment | comment-end-bang-state |
+| M-08-legacy-bogus-doctypes | legacy doctype stored; later DOCTYPE ignored | the-initial-insertion-mode |
+| M-09-attribute-forms | lowercase names, unquoted/boolean values, first-wins duplicates, entities | attribute-name-state |
+| M-10-nul-controls | NUL reference to U+FFFD; control reference emitted | numeric-character-reference-end-state |
 
 Task 0.2 verified all eleven fixtures with `inoda-desktop --screenshot`; every pipeline
 run completed without a panic. Task 0.14 adds `tools/check-cohort-a.ps1` and the committed

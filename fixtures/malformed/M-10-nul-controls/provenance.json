@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-11-30",
+    "method":  "hand-authored",
+    "cohort":  "malformed",
+    "spec":  "https://html.spec.whatwg.org/multipage/tokenizer.html#numeric-character-reference-end-state (NUL reference becomes U+FFFD; control references emit the control)",
+    "index_sha256":  "c87d6f4c398ae10fe6232a5801aea0418559d39aafec2416f2556e642c4ec704",
+    "files":  [
+
+              ],
+    "notes":  "Deliberately broken HTML per implementation-plan task 1.3; engine unit tests assert the spec-plausible tree outcome, and the file seeds the fuzz_parse_html corpus."
+}

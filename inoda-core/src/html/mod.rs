@@ -24,20 +24,15 @@
 //! - `<template>` contents are parsed as the template element's children and
 //!   skipped by layout and rendering (inert per spec); they remain visible in
 //!   dumps. A separate document fragment is revisit-at-6.16 scope.
-//! - Stylesheet collection happens once after `finish()` in document order,
-//!   replacing the retired builder's mid-parse accumulation; final content is
-//!   identical.
+//! - Stylesheet collection happens once after `finish()` in document order;
+//!   final content is identical to the retired builder's mid-parse
+//!   accumulation.
 //!
-//! Attribute caps are unchanged from the retired builder: first 32 attributes
-//! win (`MAX_ATTRIBUTES`), values truncate at 16 KB on a char boundary
-//! (`MAX_ATTRIBUTE_VALUE_LEN`), and duplicate attribute names keep the first
-//! occurrence (the tokenizer reports the parse error; the sink keeps first).
+//! Attribute caps: first 32 attributes win (`MAX_ATTRIBUTES`), values
+//! truncate at 16 KB on a char boundary (`MAX_ATTRIBUTE_VALUE_LEN`), and
+//! duplicate attribute names keep the first occurrence (the tokenizer reports
+//! the parse error; the sink keeps first).
 
-// Kept only for the task-1.1 parity harness; both are deleted by task 1.2.
-#[cfg(test)]
-mod legacy;
-#[cfg(test)]
-mod parity;
 mod sink;
 
 use crate::dom::Document;

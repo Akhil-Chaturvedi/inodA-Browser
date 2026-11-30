@@ -6,8 +6,11 @@ or memory use.
 
 ## Provenance
 
-- **Source state:** task-1.1 working tree (html5ever 0.40.1 parser swap; parent
-  commit `c8c252b3`; content is exactly the task-1.1 commit).
+- **Source state:** task-1.2 working tree (html5ever 0.40.1 parser swap with the
+  html5gum builder removed; parent commit `94673a2`). The binary-size section is
+  measured at this state. The performance and memory tables were measured at the
+  task-1.1 tree, whose parse pipeline is unchanged by task 1.2 (only unused retired
+  builder code was removed).
 - **Measurement date:** 2026-11-30, local time.
 - **Host:** Microsoft Windows 10 Pro.
 - **Toolchain:** `rustc 1.93.1 (01f6ddf75 2026-02-11)`.
@@ -49,11 +52,13 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
 | `inoda-desktop/target/release/inoda-desktop.exe` | 6,215,168 | 5.927 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-29449814a1024c0e.rlib` | 4,017,292 | 3.831 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,016,128 | 3.830 | measured file size |
 
 Compared with the previous baseline, the executable grew by 490,496 bytes (8.6%) and the
-engine rlib by 147,170 bytes (3.8%): html5ever/markup5ever/tendril/web_atoms replaced
-html5gum, and `string_cache` 0.11 / `phf` 0.14 replaced 0.9/0.11. The `.rlib` and `.exe`
+engine rlib by 146,006 bytes (3.8%): html5ever/markup5ever/tendril/web_atoms replaced
+html5gum, and `string_cache` 0.11 / `phf` 0.14 replaced 0.9/0.11. Removing the retired
+html5gum builder in task 1.2 trimmed the rlib by 1,164 bytes from the task-1.1
+measurement; the executable is byte-for-byte the same size. The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in
 the executable; see `inoda-desktop/fonts/provenance.json`. These Windows release sizes

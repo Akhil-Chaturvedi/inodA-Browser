@@ -8,7 +8,6 @@ cosmic-text = { version = "0.12", default-features = false, features = ["std", "
 cssparser = "0.36.0"
 generational-arena = "0.2.9"
 html5ever = "0.40.1"
-html5gum = "0.5"
 phf = { version = "0.14", features = ["macros"] }
 # Git-pinned to DelSkayn/rquickjs@b462d978 (post-0.14.0, no breaking changes):
 # its vendored quickjs is exactly quickjs-ng v0.17.0 (6d46d07), which contains the fix

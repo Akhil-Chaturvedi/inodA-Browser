@@ -66,15 +66,17 @@ Every fixture directory carries `provenance.json`:
 - `captured` — UTC capture timestamp
 - `method` — `"singlefile"` or `"fetch-fixture.ps1"`
 - `cohort` — a/b/c/malformed
-- `index_sha256` — hash of the captured HTML at acquisition time
+- `index_sha256` — hash of the final rewritten `index.html`
 - `files[]` — every subresource: source URL, local path, SHA-256
 - `notes` — optional capture limitations; cohort-C script captures record that
   runtime-JavaScript-built DOM is absent by construction
 
 Provenance is what makes a fixture auditable: anyone can re-derive what was captured,
 when, from where, and verify none of the bytes changed since. The acquisition script
-limits each request to 30 seconds and retries transient failures three times; missing
-subresources are warnings rather than a reason to discard the page capture.
+allows only public HTTP(S) destinations (including redirects), fails HTTP error
+statuses, caps each response and the aggregate capture, retries transient failures
+three times, and hashes rewritten bytes. Missing subresources are warnings rather than
+a reason to discard the page capture.
 
 ## Refresh rule
 

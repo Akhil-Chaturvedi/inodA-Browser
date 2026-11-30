@@ -134,14 +134,27 @@ impl RendererBackend for SkiaBackend {
         x: f32,
         y: f32,
         glyphs: &[cosmic_text::LayoutGlyph],
-        _size: f32,
+        size: f32,
         color: Color,
     ) {
         let mut font_system = self.font_system.borrow_mut();
+        let pixmap_width = self.pixmap.width() as i32;
+        let pixmap_height = self.pixmap.height() as i32;
+        // Reject glyphs that cannot reach the target even after swash
+        // placement. The margin is deliberately generous for ascenders,
+        // descenders, and large font sizes.
+        let cull_margin = (size.abs() * 4.0 + 64.0) as i32;
         for glyph in glyphs {
             // Bakes the run origin (x, baseline y) and subpixel quantization
             // into a pixel-aligned position plus a cache key.
             let physical = glyph.physical((x, y), 1.0);
+            if physical.x < -cull_margin
+                || physical.x > pixmap_width + cull_margin
+                || physical.y < -cull_margin
+                || physical.y > pixmap_height + cull_margin
+            {
+                continue;
+            }
             self.glyph_requests += 1;
             let new_key = self.seen_glyph_keys.insert(physical.cache_key);
             let image = match self.swash_cache.get_image(&mut font_system, physical.cache_key) {

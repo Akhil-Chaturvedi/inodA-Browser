@@ -32,7 +32,9 @@
 //! optional host current/peak working-set sizes as JSON.
 //! `--viewport WxH --screenshot <file.html> <out.png>` and `--viewport WxH
 //! <file.html>` (task 0.19) exercise the versioned HostHal viewport contract.
-//! Interactive windows are resizable and re-run layout on logical-size changes.
+//! Interactive windows are resizable. Resizes retain the parsed document,
+//! bundled fonts, and text buffers, rerun layout, and rebuild presentation
+//! only after page/window geometry changes.
 
 mod backend;
 mod fonts;
@@ -290,24 +292,26 @@ fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String
 /// backgrounds — the browser-default page background is host-side, like the
 /// window and event loop themselves.
 fn render_page(path: &str) -> Result<Pixmap, String> {
-    render_page_detailed(path, None).map(|(pixmap, _)| pixmap)
+    render_page_detailed(path, None, false).map(|(pixmap, _)| pixmap)
 }
 
 fn render_page_at_viewport(path: &str, viewport: Viewport) -> Result<Pixmap, String> {
-    render_page_detailed_with_viewport(path, None, viewport).map(|(pixmap, _)| pixmap)
+    render_page_detailed_with_viewport(path, None, viewport, false).map(|(pixmap, _)| pixmap)
 }
 
 fn render_page_detailed(
     path: &str,
     shared_fonts: Option<Rc<RefCell<FontSystem>>>,
+    collect_memory: bool,
 ) -> Result<(Pixmap, PageRenderStats), String> {
-    render_page_detailed_with_viewport(path, shared_fonts, Viewport::default())
+    render_page_detailed_with_viewport(path, shared_fonts, Viewport::default(), collect_memory)
 }
 
 fn render_page_detailed_with_viewport(
     path: &str,
     shared_fonts: Option<Rc<RefCell<FontSystem>>>,
     viewport: Viewport,
+    collect_memory: bool,
 ) -> Result<(Pixmap, PageRenderStats), String> {
     let pipeline_started = Instant::now();
     let (mut doc, parse) = parse_styled_document_with_stats(path)?;
@@ -361,7 +365,11 @@ fn render_page_detailed_with_viewport(
     );
     let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
     let glyph_stats = backend.glyph_cache_stats();
-    let memory = memory::sample_process_memory();
+    let memory = if collect_memory {
+        memory::sample_process_memory()
+    } else {
+        Default::default()
+    };
     let stats = PageRenderStats {
         parse,
         dom_nodes: doc.nodes.len(),
@@ -374,12 +382,77 @@ fn render_page_detailed_with_viewport(
         glyph_requests: glyph_stats.requests,
         glyph_cache_entries: glyph_stats.unique_glyphs,
         glyph_cache_estimate_bytes: glyph_stats.estimate_bytes,
-        dom_est_bytes: doc.estimate_memory_bytes(),
-        taffy_est_bytes: inoda_core::layout::estimate_taffy_bytes(&doc),
+        dom_est_bytes: if collect_memory {
+            doc.estimate_memory_bytes()
+        } else {
+            0
+        },
+        taffy_est_bytes: if collect_memory {
+            inoda_core::layout::estimate_taffy_bytes(&doc)
+        } else {
+            0
+        },
         rss_bytes: memory.rss_bytes,
         peak_rss_bytes: memory.peak_rss_bytes,
     };
     Ok((backend.pixmap, stats))
+}
+
+struct PageRenderState {
+    document: inoda_core::dom::Document,
+    fonts: Rc<RefCell<FontSystem>>,
+    buffers: HashMap<inoda_core::dom::NodeId, Buffer>,
+}
+
+impl PageRenderState {
+    fn load(path: &str) -> Result<Self, String> {
+        let (document, _) = parse_styled_document_with_stats(path)?;
+        Ok(Self {
+            document,
+            fonts: Rc::new(RefCell::new(fonts::bundled_font_system())),
+            buffers: HashMap::new(),
+        })
+    }
+
+    fn render(&mut self, viewport: Viewport) -> Result<Pixmap, String> {
+        inoda_core::hal::HostHal::set_viewport(&mut self.document, viewport.width, viewport.height)
+            .map_err(|error| format!("could not set viewport: {error}"))?;
+        let (root_taffy, _) = inoda_core::layout::compute_layout_with_timings(
+            &mut self.document,
+            viewport.width as f32,
+            viewport.height as f32,
+            &mut self.fonts.borrow_mut(),
+            &mut self.buffers,
+        );
+        let mut backend = backend::SkiaBackend::new(
+            viewport.width,
+            viewport.height,
+            self.fonts.clone(),
+        );
+        backend.fill_rect(
+            0.0,
+            0.0,
+            viewport.width as f32,
+            viewport.height as f32,
+            inoda_core::render::Color {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+                a: 0xFF,
+            },
+        );
+        inoda_core::render::draw_layout_tree(
+            &mut backend,
+            &self.document,
+            &self.document.taffy_tree,
+            self.document.root_id,
+            root_taffy,
+            0.0,
+            0.0,
+            &self.buffers,
+        );
+        Ok(backend.pixmap)
+    }
 }
 
 fn parse_viewport(value: &str) -> Result<Viewport, String> {
@@ -411,7 +484,8 @@ fn run_perf(path: &str) -> Result<String, String> {
     let shared_fonts = Rc::new(RefCell::new(fonts::bundled_font_system()));
     let font_init_ms = font_init_started.elapsed().as_secs_f64() * 1000.0;
 
-    let (_warm_pixmap, mut warm_stats) = render_page_detailed(path, Some(shared_fonts.clone()))?;
+    let (_warm_pixmap, mut warm_stats) =
+        render_page_detailed(path, Some(shared_fonts.clone()), false)?;
     warm_stats.font_init_ms = font_init_ms;
     warm_stats.total_ms += font_init_ms;
 
@@ -422,7 +496,7 @@ fn run_perf(path: &str) -> Result<String, String> {
     let steady_started = Instant::now();
     let mut runs = 0_u64;
     loop {
-        let (_pixmap, _) = render_page_detailed(path, Some(shared_fonts.clone()))?;
+        let (_pixmap, _) = render_page_detailed(path, Some(shared_fonts.clone()), false)?;
         runs += 1;
         if steady_started.elapsed() >= PERF_STEADY_STATE_BUDGET {
             break;
@@ -439,7 +513,7 @@ fn run_perf(path: &str) -> Result<String, String> {
             "\"shaping_ms\":{},\"render_ms\":{},\"read_ms\":{},\"font_init_ms\":{},",
             "\"total_ms\":{},\"glyph_cache_estimate\":{},\"glyph_cache_entries\":{},",
             "\"glyph_requests\":{},\"execs_per_sec\":{},\"steady_state_runs\":{},",
-            "\"steady_state_ms\":{},\"time_budget_ms\":2000}}\n"
+            "\"steady_state_ms\":{},\"time_budget_ms\":{}}}\n"
         ),
         warm_stats.parse.source_bytes,
         warm_stats.dom_nodes,
@@ -459,13 +533,14 @@ fn run_perf(path: &str) -> Result<String, String> {
         execs_per_sec,
         runs,
         steady_ms,
+        PERF_STEADY_STATE_BUDGET.as_millis(),
     ))
 }
 
 fn run_mem(path: &str) -> Result<String, String> {
     // Keep the rendered pixmap alive while reporting the sample taken at the
     // end of the pipeline, when the DOM, text buffers, and backend were alive.
-    let (_pixmap, stats) = render_page_detailed(path, None)?;
+    let (_pixmap, stats) = render_page_detailed(path, None, true)?;
     let rss = stats
         .rss_bytes
         .map(|value| value.to_string())
@@ -568,18 +643,22 @@ enum Screen {
     /// A file was requested but could not be loaded: the offline chrome is
     /// the shell-level error page (task 0.4), shown immediately.
     LoadError,
-    /// A rendered page plus its source, so a resize can re-run the pipeline.
+    /// A rendered page with retained DOM/font/buffer caches for resize.
     Page {
-        path: String,
+        state: PageRenderState,
         pixmap: Pixmap,
         viewport: Viewport,
     },
 }
 
 fn load_page_screen(path: &str, viewport: Viewport) -> Screen {
-    match render_page_at_viewport(path, viewport) {
-        Ok(pixmap) => Screen::Page {
-            path: path.to_string(),
+    match PageRenderState::load(path).and_then(|mut state| {
+        state
+            .render(viewport)
+            .map(|pixmap| (state, pixmap))
+    }) {
+        Ok((state, pixmap)) => Screen::Page {
+            state,
             pixmap,
             viewport,
         },
@@ -613,6 +692,7 @@ fn run_window(mut screen: Screen) {
         Screen::Skeleton => Some(ShellState::Loading { frames: 0 }),
         Screen::LoadError => Some(ShellState::Offline),
     };
+    let mut page_dirty = matches!(&screen, Screen::Page { .. });
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         let current_size = window.get_size();
@@ -620,8 +700,9 @@ fn run_window(mut screen: Screen) {
             window_size = current_size;
             buf.resize(current_size.0 * current_size.1, 0);
             buf.fill(0);
+            page_dirty = true;
             if let Screen::Page {
-                path,
+                state,
                 pixmap,
                 viewport,
             } = &mut screen
@@ -632,7 +713,7 @@ fn run_window(mut screen: Screen) {
                 )
                 .expect("clamped window viewport is nonzero");
                 if next != *viewport {
-                    match render_page_at_viewport(path, next) {
+                    match state.render(next) {
                         Ok(rendered) => {
                             *pixmap = rendered;
                             *viewport = next;
@@ -662,8 +743,11 @@ fn run_window(mut screen: Screen) {
                 &mut buf,
                 window_size.0,
             );
-        } else if let Screen::Page { pixmap, .. } = &screen {
-            blit_page_2x(pixmap, &mut buf, window_size.0);
+        } else if page_dirty {
+            if let Screen::Page { pixmap, .. } = &screen {
+                blit_page_2x(pixmap, &mut buf, window_size.0);
+            }
+            page_dirty = false;
         }
 
         if window_size.0 != 0 && window_size.1 != 0 {

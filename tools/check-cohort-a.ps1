@@ -87,10 +87,33 @@ function Test-ProcessSuccess($Result, [string]$FixtureName, [string]$Stage) {
 function Test-FiniteBox($Box) {
     if ($null -eq $Box) { return $true }
     foreach ($name in @("x", "y", "width", "height")) {
+        if ($null -eq $Box.$name) { return $false }
         $value = [double]$Box.$name
         if ([double]::IsNaN($value) -or [double]::IsInfinity($value)) { return $false }
     }
     return ([double]$Box.width -ge 0.0 -and [double]$Box.height -ge 0.0)
+}
+
+function Find-ActiveIndexByRight($Active, [double]$MinimumRight) {
+    $low = 0
+    $high = $Active.Count
+    while ($low -lt $high) {
+        $middle = [int](($low + $high) / 2)
+        if ([double]$Active[$middle].Right -lt $MinimumRight) { $low = $middle + 1 }
+        else { $high = $middle }
+    }
+    return $low
+}
+
+function Find-ActiveInsertIndexByX($Active, [double]$X) {
+    $low = 0
+    $high = $Active.Count
+    while ($low -lt $high) {
+        $middle = [int](($low + $high) / 2)
+        if ([double]$Active[$middle].X -lt $X) { $low = $middle + 1 }
+        else { $high = $middle }
+    }
+    return $low
 }
 
 function Get-TextOverlapMetrics($Layout) {
@@ -98,6 +121,9 @@ function Get-TextOverlapMetrics($Layout) {
     foreach ($node in $Layout.nodes) {
         if ($node.kind -ne "text") { continue }
         foreach ($run in $node.text_runs) {
+            if ($null -eq $run) {
+                throw "null text-run geometry on $($node.id)"
+            }
             if (-not (Test-FiniteBox $run)) {
                 throw "non-finite or negative text-run geometry on $($node.id)"
             }
@@ -113,16 +139,22 @@ function Get-TextOverlapMetrics($Layout) {
         }
     }
 
-    # Sweep top-to-bottom instead of comparing every pair across the document.
+    # Sweep top-to-bottom and index the active set by X so x-disjoint runs do
+    # not enter pairwise comparison. Expired items inside the scanned slice are
+    # removed; items outside the slice are examined only when a later run's
+    # X range reaches them.
     $sorted = $runs | Sort-Object Y
     $active = New-Object System.Collections.Generic.List[object]
     $pairs = 0
     $examples = New-Object System.Collections.Generic.List[string]
     foreach ($run in $sorted) {
-        for ($index = $active.Count - 1; $index -ge 0; $index--) {
+        $scanStart = Find-ActiveIndexByRight $active ([double]$run.X - $Epsilon)
+        $dead = New-Object System.Collections.Generic.List[int]
+        for ($index = $scanStart; $index -lt $active.Count; $index++) {
             $other = $active[$index]
+            if ([double]$other.X -gt [double]$run.Right + $Epsilon) { break }
             if ([double]$other.Bottom -le [double]$run.Y + $Epsilon) {
-                $active.RemoveAt($index)
+                $dead.Add($index)
                 continue
             }
             $xOverlap = [Math]::Min([double]$other.Right, [double]$run.Right) - [Math]::Max([double]$other.X, [double]$run.X)
@@ -134,7 +166,11 @@ function Get-TextOverlapMetrics($Layout) {
                 }
             }
         }
-        $active.Add($run)
+        for ($index = $dead.Count - 1; $index -ge 0; $index--) {
+            $active.RemoveAt($dead[$index])
+        }
+        $insertIndex = Find-ActiveInsertIndexByX $active ([double]$run.X)
+        $active.Insert($insertIndex, $run)
     }
     return [PSCustomObject]@{ Pairs = $pairs; Examples = $examples }
 }
@@ -177,6 +213,11 @@ function Invoke-LayoutChecks($Layout) {
 $baseline = $null
 if (-not $UpdateBaseline) {
     $baseline = Get-Content -LiteralPath $BaselinePath -Raw | ConvertFrom-Json
+    # The committed baseline is the source of truth for the geometry contract;
+    # the constants above are only fallbacks while deliberately rebaselining.
+    $ViewportWidth = [double]$baseline.viewport.width
+    $ViewportHeight = [double]$baseline.viewport.height
+    $Epsilon = [double]$baseline.viewport.epsilon
 }
 $fixtures = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "fixtures\a") -Directory -Filter "A-*" | Sort-Object Name)
 if ($fixtures.Count -eq 0) {

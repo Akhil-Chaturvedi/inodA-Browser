@@ -10,7 +10,9 @@
 //! implement the `RendererBackend` trait using their own raster target.
 //! The renderer is decoupled from the shaping system, receiving pre-shaped
 //! glyph slices to allow for hardware-accelerated backends without
-//! CPU-side font-shaping dependencies.
+//! CPU-side font-shaping dependencies. Ordinary children accumulate their DOM
+//! parent origin; absolute children resolve against the nearest positioned
+//! ancestor, matching `layout::dump_layout`.
 
 use cosmic_text::Buffer;
 use std::collections::HashMap;
@@ -52,13 +54,30 @@ pub fn draw_layout_tree<R: RendererBackend>(
 ) {
     // Reusable scratch buffer for collecting child tuples — avoids a
     // per-element `Vec::new()` allocation on every iteration (Item 6).
-    let mut children_buf: Vec<(crate::dom::NodeId, taffy::NodeId, f32, f32)> = Vec::new();
-    let mut stack = vec![(root_node_id, root_layout_node_id, root_offset_x, root_offset_y)];
+    let mut children_buf: Vec<(crate::dom::NodeId, taffy::NodeId, f32, f32, usize)> = Vec::new();
+    let mut origins =
+        crate::layout::LayoutOriginTracker::new(root_offset_x, root_offset_y);
+    let mut stack = vec![(
+        root_node_id,
+        root_layout_node_id,
+        root_offset_x,
+        root_offset_y,
+        0_usize,
+    )];
 
-    while let Some((node_id, layout_node_id, offset_x, offset_y)) = stack.pop() {
+    while let Some((node_id, layout_node_id, offset_x, offset_y, containing_len)) = stack.pop() {
+        origins.truncate(containing_len);
+        let position = match document.nodes.get(node_id) {
+            Some(crate::dom::Node::Element(data)) => data.computed.position,
+            _ => crate::dom::PositionKeyword::Static,
+        };
+        let (base_x, base_y) =
+            origins.base_for_child(offset_x, offset_y, position);
         if let Ok(layout) = layout_tree.layout(layout_node_id) {
-            let abs_x = offset_x + layout.location.x;
-            let abs_y = offset_y + layout.location.y;
+            let abs_x = base_x + layout.location.x;
+            let abs_y = base_y + layout.location.y;
+            origins.push(abs_x, abs_y, crate::layout::is_positioned(position));
+            let child_containing_len = origins.len();
 
             match document.nodes.get(node_id) {
                 Some(crate::dom::Node::Element(data)) => {
@@ -106,7 +125,7 @@ pub fn draw_layout_tree<R: RendererBackend>(
                         };
 
                         if let Some(tn) = t_node {
-                            children_buf.push((c, tn, abs_x, abs_y));
+                            children_buf.push((c, tn, abs_x, abs_y, child_containing_len));
                         }
                         dom_child_id = document.next_sibling_of(c);
                     }
@@ -151,7 +170,7 @@ pub fn draw_layout_tree<R: RendererBackend>(
                         };
 
                         if let Some(tn) = t_node {
-                            children_buf.push((c, tn, abs_x, abs_y));
+                            children_buf.push((c, tn, abs_x, abs_y, child_containing_len));
                         }
                         dom_child_id = document.next_sibling_of(c);
                     }

@@ -2,9 +2,12 @@
 //!
 //! The output reflects the current arena, not the original source bytes. Class
 //! and recognized inline-style declarations are reconstructed from their
-//! dedicated fields. Comments and doctypes have no DOM representation. JSON
-//! output uses `index:generation` node IDs so style and layout dumps can be
-//! joined without depending on arena allocation order.
+//! dedicated fields, but stored `class`/`style` attributes take precedence so
+//! setAttribute state is not serialized twice. Comments and doctypes have no
+//! DOM representation. Indentation is bounded for pathological nesting and a
+//! hard output cap prevents unbounded diagnostic allocation. JSON output uses
+//! `index:generation` node IDs so style and layout dumps can be joined without
+//! depending on arena allocation order.
 
 use super::{
     AlignItemsKeyword, ComputedStyle, DisplayKeyword, Document, FlexDirectionKeyword,
@@ -17,6 +20,11 @@ enum DumpEvent {
     Close(NodeId, usize),
 }
 
+/// Keep diagnostic indentation bounded for pathological nesting.
+const MAX_INDENT_DEPTH: usize = 64;
+/// Hard cap for one diagnostic dump; allocator growth must not be unbounded.
+const MAX_DUMP_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Serialize the root's children as indented HTML using an explicit stack.
 pub fn dump_dom(document: &Document) -> String {
     let mut output = String::new();
@@ -24,6 +32,10 @@ pub fn dump_dom(document: &Document) -> String {
     push_children(document, document.root_id, 0, &mut stack);
 
     while let Some(event) = stack.pop() {
+        if output.len() >= MAX_DUMP_OUTPUT_BYTES {
+            output.push_str("\n<!-- dump truncated at output limit -->\n");
+            break;
+        }
         match event {
             DumpEvent::Close(node_id, depth) => {
                 if let Some(Node::Element(element)) = document.nodes.get(node_id) {
@@ -40,25 +52,29 @@ pub fn dump_dom(document: &Document) -> String {
                     output.push('\n');
                 }
                 Some(Node::Element(element)) => {
+                    let stored_class = has_attribute(element, "class");
+                    let stored_style = has_attribute(element, "style");
                     indent(&mut output, depth);
                     output.push('<');
                     output.push_str(&element.tag_name);
                     for (name, value) in &element.attributes {
                         push_attribute(&mut output, name, value);
                     }
-                    if !element.classes.is_empty() {
+                    if !stored_class && !element.classes.is_empty() {
                         push_attribute(&mut output, "class", &element.classes);
                     }
-                    if let Some(declarations) = &element.cached_inline_styles {
-                        let style = declarations
-                            .iter()
-                            .map(|(name, value)| {
-                                format!("{}:{}", name.as_str(), style_value_css(value))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(";");
-                        if !style.is_empty() {
-                            push_attribute(&mut output, "style", &style);
+                    if !stored_style {
+                        if let Some(declarations) = &element.cached_inline_styles {
+                            let style = declarations
+                                .iter()
+                                .map(|(name, value)| {
+                                    format!("{}:{}", name.as_str(), style_value_css(value))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(";");
+                            if !style.is_empty() {
+                                push_attribute(&mut output, "style", &style);
+                            }
                         }
                     }
                     output.push_str(">\n");
@@ -91,8 +107,15 @@ fn push_children(document: &Document, parent: NodeId, depth: usize, stack: &mut 
     }
 }
 
+fn has_attribute(element: &super::ElementData, name: &str) -> bool {
+    element
+        .attributes
+        .iter()
+        .any(|(stored_name, _)| stored_name.eq_ignore_ascii_case(name))
+}
+
 fn indent(output: &mut String, depth: usize) {
-    for _ in 0..depth {
+    for _ in 0..depth.min(MAX_INDENT_DEPTH) {
         output.push_str("  ");
     }
 }
@@ -457,6 +480,7 @@ pub(crate) fn push_json_string(output: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::{dump_dom, dump_styles};
+    use crate::dom::Node;
     use crate::{css, html};
 
     #[test]
@@ -507,14 +531,34 @@ mod tests {
     }
 
     #[test]
-    fn dump_handles_deep_trees_without_recursion() {
-        const DEPTH: usize = 2_048;
+    fn dump_avoids_duplicate_class_and_style_attributes() {
+        let mut document = html::parse_html("<div>stored</div>");
+        let div_id = document
+            .first_child_of(document.root_id)
+            .expect("div child");
+        let Node::Element(element) = &mut document.nodes.get_mut(div_id).expect("div") else {
+            panic!("child is not an element");
+        };
+        // This simulates the state after setAttribute updates both storage
+        // paths: the dedicated fields and the stored attribute list.
+        element.attributes.push(("class".to_string(), "stored".to_string()));
+        element
+            .attributes
+            .push(("style".to_string(), "color:#010203".to_string()));
+        let dump = dump_dom(&document);
+        assert_eq!(dump.matches("class=").count(), 1);
+        assert_eq!(dump.matches("style=").count(), 1);
+    }
+
+    #[test]
+    fn dump_caps_indentation_for_deep_trees() {
+        const DEPTH: usize = 20_048;
         let mut source = "<div>".repeat(DEPTH);
         source.push('x');
         source.push_str(&"</div>".repeat(DEPTH));
         let dump = dump_dom(&html::parse_html(&source));
         assert_eq!(dump.matches("<div>").count(), DEPTH);
         assert_eq!(dump.matches("</div>").count(), DEPTH);
-        assert!(dump.contains("x\n"));
+        assert!(dump.len() < 8 * 1024 * 1024);
     }
 }

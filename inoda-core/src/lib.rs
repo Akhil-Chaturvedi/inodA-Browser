@@ -814,7 +814,60 @@ mod tests {
     }
 
     #[test]
+    fn test_absolute_global_origin_ignores_unpositioned_intermediate() {
+        // Taffy reports an absolute child's location relative to its containing
+        // block. The renderer must then place it at that ancestor's global
+        // origin, not at the origin of an unpositioned DOM parent in between.
+        use crate::render::{Color, RendererBackend};
+        use cosmic_text::FontSystem;
+        use std::collections::HashMap;
+
+        struct FillRecorder {
+            fills: Vec<(f32, f32, f32, f32)>,
+        }
+
+        impl RendererBackend for FillRecorder {
+            fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, _color: Color) {
+                self.fills.push((x, y, w, h));
+            }
+
+            fn stroke_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _line_width: f32, _color: Color) {}
+            fn draw_glyphs(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _glyphs: &[cosmic_text::LayoutGlyph],
+                _size: f32,
+                _color: Color,
+            ) {
+            }
+        }
+
+        let html = r#"<div style="position: relative; margin-left: 20px; margin-top: 30px; width: 200px; height: 200px; background-color: #010203;">
+            <div style="margin-left: 5px; margin-top: 7px; width: 50px; height: 50px;">
+                <div id="abs" style="position: absolute; top: 10px; left: 10px; width: 10px; height: 10px; background-color: #040506;"></div>
+            </div>
+        </div>"#;
+        let mut doc = crate::html::parse_html(html);
+        let stylesheet = crate::css::StyleSheet::default();
+        crate::css::compute_styles(&mut doc, &stylesheet);
+        let mut fonts = FontSystem::new();
+        let mut buffers = HashMap::new();
+        let root = crate::layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+        let mut recorder = FillRecorder { fills: Vec::new() };
+        crate::render::draw_layout_tree(&mut recorder, &doc, &doc.taffy_tree, doc.root_id, root, 0.0, 0.0, &buffers);
+
+        let absolute_fill = recorder
+            .fills
+            .iter()
+            .find(|(_, _, w, h)| *w == 10.0 && *h == 10.0)
+            .expect("absolute box fill");
+        assert_eq!((absolute_fill.0, absolute_fill.1), (30.0, 40.0));
+    }
+
+    #[test]
     fn test_taffy_capability_percent_max_size() {
+
         // Plan 2.x integration point: Taffy 0.15 models min/max sizing as
         // LengthPercentageAuto, so percentage min/max constraints are expressible
         // where 0.9's Dimension could not carry an automatic minimum. This is the

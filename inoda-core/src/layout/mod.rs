@@ -69,8 +69,8 @@ const MEASURE_WIDTH_EPSILON: f32 = 1e-3;
 
 /// Approximate Taffy-owned storage using public record sizes.
 ///
-/// Includes the tree, per-node style/two layouts/nine cache outputs/link
-/// records, text measure contexts, and known child edges. SlotMap capacity,
+/// Includes the tree, per-node style/two layouts/public cache record/link
+/// estimates, text measure contexts, and known child edges. SlotMap capacity,
 /// allocator overhead, and grid/detail allocations are private and excluded.
 pub fn estimate_taffy_bytes(document: &crate::dom::Document) -> usize {
     use crate::dom::Node;
@@ -90,7 +90,7 @@ pub fn estimate_taffy_bytes(document: &crate::dom::Document) -> usize {
 
     let node_record = std::mem::size_of::<Style>()
         + 2 * std::mem::size_of::<taffy::Layout>()
-        + 9 * std::mem::size_of::<taffy::LayoutOutput>()
+        + std::mem::size_of::<taffy::Cache>()
         + std::mem::size_of::<Vec<taffy::NodeId>>()
         + 3 * std::mem::size_of::<taffy::NodeId>();
     std::mem::size_of::<TaffyTree<crate::dom::TextMeasureContext>>()
@@ -101,6 +101,55 @@ pub fn estimate_taffy_bytes(document: &crate::dom::Document) -> usize {
         + child_edges * std::mem::size_of::<taffy::NodeId>()
 }
 
+pub(crate) struct LayoutOriginTracker {
+    frames: Vec<(f32, f32, bool)>,
+    root_x: f32,
+    root_y: f32,
+}
+
+impl LayoutOriginTracker {
+    pub(crate) fn new(root_x: f32, root_y: f32) -> Self {
+        Self {
+            frames: Vec::new(),
+            root_x,
+            root_y,
+        }
+    }
+
+    pub(crate) fn push(&mut self, abs_x: f32, abs_y: f32, is_positioned: bool) {
+        self.frames.push((abs_x, abs_y, is_positioned));
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.frames.truncate(len);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(crate) fn base_for_child(
+        &self,
+        parent_abs_x: f32,
+        parent_abs_y: f32,
+        position: crate::dom::PositionKeyword,
+    ) -> (f32, f32) {
+        if position != crate::dom::PositionKeyword::Absolute {
+            return (parent_abs_x, parent_abs_y);
+        }
+        for (abs_x, abs_y, is_positioned) in self.frames.iter().rev() {
+            if *is_positioned {
+                return (*abs_x, *abs_y);
+            }
+        }
+        (self.root_x, self.root_y)
+    }
+}
+
+pub(crate) fn is_positioned(position: crate::dom::PositionKeyword) -> bool {
+    position != crate::dom::PositionKeyword::Static
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LayoutTimings {
     /// Buffer preparation, intrinsic shaping, and Taffy tree construction.
@@ -109,12 +158,6 @@ pub struct LayoutTimings {
     pub solver_ms: f64,
     /// Final shaping at resolved node widths.
     pub shaping_ms: f64,
-}
-
-impl LayoutTimings {
-    pub fn total_ms(self) -> f64 {
-        self.build_ms + self.solver_ms + self.shaping_ms
-    }
 }
 
 pub fn compute_layout(
@@ -539,11 +582,12 @@ fn build_taffy_node(
             style.border.left = dim;
         }
 
-        // Position mapping: Static and Relative both map to Taffy::Relative (Taffy has no Static).
-        // The distinction is handled by whether inset values are applied.
+        // Position mapping: Taffy models CSS Static, Relative, and Absolute.
+        // Static nodes are not containing blocks; Relative nodes are.
         style.position = match computed.position {
+            crate::dom::PositionKeyword::Static => taffy::style::Position::Static,
+            crate::dom::PositionKeyword::Relative => taffy::style::Position::Relative,
             crate::dom::PositionKeyword::Absolute => taffy::style::Position::Absolute,
-            _ => taffy::style::Position::Relative,
         };
 
         // Inset mapping — only apply for non-static positioning.

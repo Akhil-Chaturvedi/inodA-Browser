@@ -32,15 +32,15 @@ render::draw_layout_tree()  -- iterative stack-based traversal (no recursion),
                                draw_glyphs (text content)
 ```
 
-`dom::dump_dom()` is a diagnostic side exit from the pipeline: it walks the arena with an explicit event stack and writes indented HTML without running style or layout. Text and attribute values are escaped, HTML void elements have no closing tag, and `class` plus recognized inline-style declarations are reconstructed from dedicated element storage. The dump describes the current arena rather than original source bytes; the current parser has no comment/doctype nodes and does not retain raw script/style text as DOM children.
+`dom::dump_dom()` is a diagnostic side exit from the pipeline: it walks the arena with an explicit event stack and writes indented HTML without running style or layout. Text and attribute values are escaped, HTML void elements have no closing tag, and dedicated `class`/style storage is reconstructed only when no stored attribute already occupies that name. Indentation depth is bounded and a hard output cap prevents unbounded diagnostic allocation. The dump describes the current arena rather than original source bytes; the current parser has no comment/doctype nodes and does not retain raw script/style text as DOM children.
 
 After `css::compute_styles()`, `dom::dump_styles()` emits one JSON object per root/element/text node in document order. `index:generation` IDs and parent IDs provide a stable join key for layout diagnostics. Element objects contain every field retained by `ComputedStyle`; text objects contain inherited `font-size` and `color`; the root has an empty style object. JSON strings and non-finite numbers are handled without a serialization dependency.
 
-After `layout::compute_layout()`, `layout::dump_layout()` emits the same node identities with absolute `x`/`y`/`width`/`height` boxes and a `text_runs` array. Offsets accumulate exactly as in `render::draw_layout_tree()`. Each shaped run records its line box, baseline, and source text; non-text nodes have an empty run array. Nodes remain present with `box: null` if no Taffy layout is available, and display-none subtrees are not silently filtered.
+After `layout::compute_layout()`, `layout::dump_layout()` emits the same node identities with absolute `x`/`y`/`width`/`height` boxes and a `text_runs` array. Absolute children resolve against the nearest positioned ancestor exactly as in `render::draw_layout_tree()`; ordinary children accumulate their DOM parent origin. Each shaped run records its line box, baseline, and source text; non-text nodes have an empty run array. Nodes remain present with `box: null` if no Taffy layout is available, and display-none subtrees are not silently filtered.
 
 `layout::compute_layout_with_timings()` returns the root plus `LayoutTimings` for three phases: buffer preparation/intrinsic shaping/tree construction (`build_ms`), Taffy solving including measure-closure shaping probes (`solver_ms`), and final resolved-width shaping (`shaping_ms`). `compute_layout()` remains a wrapper for callers that do not need timings; no phase or cache behavior changes.
 
-`Document::estimate_memory_bytes()` counts arena capacity, owned strings, attribute/declaration vectors, the ID map, and deletion queue. `layout::estimate_taffy_bytes()` approximates the tree plus per-node style/two-layout/nine-cache-output/link records, text contexts, and known edges. These are portable budget estimates, not allocator-exact totals: selector/atom internals, SlotMap spare capacity, grid/detail allocations, and allocator overhead are excluded. The desktop shell combines them with its glyph-cache estimate and optional Windows working-set sample.
+`Document::estimate_memory_bytes()` counts arena capacity, owned strings, attribute/declaration vectors, the ID map, and deletion queue. `layout::estimate_taffy_bytes()` approximates the tree plus per-node style/two-layout/public-cache-record/link estimates, text contexts, and known edges. These are portable budget estimates, not allocator-exact totals: selector/atom internals, SlotMap spare capacity, grid/detail allocations, and allocator overhead are excluded. The desktop shell combines them with its glyph-cache estimate and optional Windows working-set sample.
 
 ## Host HAL and viewport contract
 
@@ -226,9 +226,9 @@ JavaScript object identity (`===`) is enforced via a `_wrapNode` WeakRef cache. 
 
 ## Positioning
 
-The engine supports `position: static` (default), `position: relative`, and `position: absolute` with `top`, `right`, `bottom`, `left` inset properties. Both CSS `static` and `relative` map to Taffy's `Position::Relative`; the distinction is handled by only applying inset values when position is not `static`. Absolute positioning removes the element from normal flow.
+The engine supports `position: static` (default), `position: relative`, and `position: absolute` with `top`, `right`, `bottom`, `left` inset properties. CSS `static`, `relative`, and `absolute` map one-to-one to Taffy's corresponding positions. Inset values apply only to non-static positions. Absolute positioning removes the element from normal flow.
 
-**Containing block limitation:** Taffy positions absolute children relative to their **direct parent** in the Taffy tree, not the nearest positioned ancestor per the CSS spec. For HMI layouts where positioned parents are direct parents, this is correct. Do not attempt to work around this — it is a Taffy architectural constraint.
+**Containing block:** Taffy resolves an absolute child against its nearest positioned ancestor. The renderer and layout dump therefore maintain a containing-block origin stack: an ordinary child adds its parent's absolute origin, while an absolute child adds the nearest positioned ancestor's absolute origin (falling back to the root when no ancestor is positioned). This prevents an unpositioned intermediate element from translating an absolutely positioned descendant.
 
 ## Text measurement
 

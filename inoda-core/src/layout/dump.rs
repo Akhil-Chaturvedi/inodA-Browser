@@ -1,8 +1,10 @@
 //! Diagnostic JSON serialization of resolved Taffy layout and text runs.
 //!
-//! Absolute node offsets are accumulated with the same parent-offset rule as
-//! `render::draw_layout_tree`. Nodes without a layout result remain in the
-//! output with a null box instead of being silently omitted.
+//! Absolute node offsets use the same containing-block rule as
+//! `render::draw_layout_tree`: ordinary children accumulate their DOM parent
+//! origin, while absolute children resolve against the nearest positioned
+//! ancestor. Nodes without a layout result remain in the output with a null
+//! box instead of being silently omitted.
 
 use crate::dom::{node_key, push_json_number, push_json_string, Document, Node, NodeId};
 use cosmic_text::Buffer;
@@ -12,12 +14,19 @@ use std::collections::HashMap;
 pub fn dump_layout(document: &Document, buffers: &HashMap<NodeId, Buffer>) -> String {
     let mut output = String::from("{\n  \"nodes\": [\n");
     let mut first_node = true;
-    let mut stack = vec![(document.root_id, 0.0_f32, 0.0_f32)];
+    let mut origins = super::LayoutOriginTracker::new(0.0, 0.0);
+    let mut stack = vec![(document.root_id, 0.0_f32, 0.0_f32, 0_usize)];
 
-    while let Some((node_id, offset_x, offset_y)) = stack.pop() {
+    while let Some((node_id, offset_x, offset_y, containing_len)) = stack.pop() {
+        origins.truncate(containing_len);
         let Some(node) = document.nodes.get(node_id) else {
             continue;
         };
+        let position = match node {
+            Node::Element(element) => element.computed.position,
+            _ => crate::dom::PositionKeyword::Static,
+        };
+        let (base_x, base_y) = origins.base_for_child(offset_x, offset_y, position);
         let taffy_node = match node {
             Node::Element(element) => element.taffy_node,
             Node::Text(text) => text.taffy_node,
@@ -25,12 +34,11 @@ pub fn dump_layout(document: &Document, buffers: &HashMap<NodeId, Buffer>) -> St
         };
         let layout = taffy_node.and_then(|id| document.taffy_tree.layout(id).ok());
         let (abs_x, abs_y) = match layout {
-            Some(layout) => (
-                offset_x + layout.location.x,
-                offset_y + layout.location.y,
-            ),
-            None => (offset_x, offset_y),
+            Some(layout) => (base_x + layout.location.x, base_y + layout.location.y),
+            None => (base_x, base_y),
         };
+        origins.push(abs_x, abs_y, super::is_positioned(position));
+        let child_containing_len = origins.len();
 
         if !first_node {
             output.push_str(",\n");
@@ -81,7 +89,7 @@ pub fn dump_layout(document: &Document, buffers: &HashMap<NodeId, Buffer>) -> St
             child = document.next_sibling_of(child_id);
         }
         for child_id in children.into_iter().rev() {
-            stack.push((child_id, abs_x, abs_y));
+            stack.push((child_id, abs_x, abs_y, child_containing_len));
         }
     }
 

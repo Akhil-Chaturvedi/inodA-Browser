@@ -5,16 +5,20 @@ unmeasured on-target performance or memory use.
 
 ## Provenance
 
-- **Source commit:** `4776b168a98e51134c06e99df5cff5a5efc05935` (task 0.17).
-- **Measurement window:** 2026-11-26 to 2026-11-27, local time.
+- **Source commit:** `5f21a3d7be9c8642277e6bab1d411c7625546932` (post-review refresh).
+- **Measurement date:** 2026-11-30, local time.
 - **Host:** Microsoft Windows 10 Pro.
 - **Toolchain:** `rustc 1.93.1 (01f6ddf75 2026-02-11)`.
 - **Build:** `cargo build --release --manifest-path inoda-desktop/Cargo.toml --config profile.release.debug=0`.
 - **Method:** one warm `--perf` run and a separate `--mem` process per fixture. Performance
   runs were sequential. Each execution-rate loop ran for two seconds after the warm run,
   with complete fresh-DOM parse/style/layout/draw iterations and only the bundled font
-  database shared. Tables round timings to 0.01 ms and rates to 0.01; byte sizes and
-  counters are exact.
+  database shared. Memory collection is opt-in for `--mem` and is excluded from `--perf`.
+  Tables round timings to 0.01 ms and rates to 0.01; byte sizes and counters are exact.
+
+This refresh supersedes the earlier task-0.17 baseline after viewport glyph culling,
+opt-in memory instrumentation, and the corrected Taffy cache estimate. The prior
+measurements remain in Git history, not in this table.
 
 **Provenance labels:** `measured` means observed from an artifact, command, or OS API.
 `estimate` means a formula or target-envelope assumption with documented exclusions.
@@ -36,8 +40,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 5,715,456 | 5.451 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-f9a31aabfbbb4284.rlib` | 3,788,428 | 3.613 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 5,724,672 | 5.460 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-f9a31aabfbbb4284.rlib` | 3,870,122 | 3.691 | measured file size |
 
 The `.rlib` and `.exe` are alternative artifacts, not additive sizes: the desktop
 executable already links the engine. The three embedded font files total 1,301,256 bytes
@@ -50,15 +54,15 @@ These Windows release sizes do not predict the final embedded binary size.
 
 | Fixture | Source bytes (measured) | DOM nodes (measured) | Warm total ms (measured) | Executions/sec (measured) | Steady runs / elapsed ms | Glyph estimate bytes (estimate) |
 |---|---:|---:|---:|---:|---:|---:|
-| A-1 Wikipedia feature phone | 346,287 | 4,294 | 304.69 | 5.94 | 12 / 2,021.89 | 68,563 |
-| A-2 Hacker News thread | 6,325 | 258 | 40.97 | 87.38 | 175 / 2,002.81 | 22,012 |
-| A-3 lobste.rs thread | 111,615 | 3,837 | 216.67 | 6.48 | 13 / 2,007.38 | 56,581 |
-| A-4 GitHub repository | 317,955 | 3,060 | 210.89 | 13.30 | 27 / 2,030.72 | 43,004 |
-| A-5 Hindi Wikipedia | 317,123 | 3,206 | 494.19 | 2.57 | 6 / 2,338.46 | 218,147 |
+| A-1 Wikipedia feature phone | 346,287 | 4,294 | 272.76 | 5.67 | 12 / 2,116.81 | 3,674 |
+| A-2 Hacker News thread | 6,325 | 258 | 76.24 | 98.98 | 198 / 2,000.31 | 13,724 |
+| A-3 lobste.rs thread | 111,615 | 3,837 | 291.09 | 3.65 | 9 / 2,465.69 | 152 |
+| A-4 GitHub repository | 317,955 | 3,060 | 286.17 | 16.44 | 33 / 2,006.91 | 228 |
+| A-5 Hindi Wikipedia | 317,123 | 3,206 | 692.89 | 3.12 | 7 / 2,242.20 | 4,059 |
 
 `execs_per_sec` is a warm-font full-pipeline rate, not a frame rate or an interaction
 latency. Warm total includes file read, font initialization, parse, style, layout, final
-shaping, render, and instrumentation overhead.
+shaping, and render. It excludes opt-in memory instrumentation.
 
 ### Warm-run stage timings
 
@@ -68,14 +72,14 @@ shape is the resolved-width `shape_until_scroll` pass.
 
 | Fixture | Read | Parse | Style | Layout build | Solver | Final shape | Render | Font init |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| A-1 | 137.36 | 20.32 | 27.13 | 70.74 | 12.28 | 4.70 | 29.17 | 2.79 |
-| A-2 | 26.85 | 1.23 | 0.26 | 2.34 | 0.53 | 0.15 | 8.02 | 1.58 |
-| A-3 | 73.21 | 8.82 | 3.37 | 83.98 | 13.88 | 7.22 | 24.52 | 1.61 |
-| A-4 | 140.86 | 17.05 | 3.63 | 24.34 | 5.80 | 2.11 | 15.36 | 1.67 |
-| A-5 | 134.80 | 12.81 | 22.14 | 217.60 | 11.50 | 3.53 | 90.04 | 1.63 |
+| A-1 | 116.42 | 25.01 | 25.84 | 80.51 | 12.38 | 4.81 | 4.82 | 2.72 |
+| A-2 | 59.75 | 1.27 | 0.26 | 2.34 | 0.63 | 0.14 | 8.99 | 2.84 |
+| A-3 | 104.37 | 12.54 | 4.41 | 133.96 | 22.62 | 6.99 | 4.13 | 2.02 |
+| A-4 | 212.36 | 16.05 | 6.29 | 36.64 | 5.91 | 2.48 | 4.68 | 1.72 |
+| A-5 | 402.72 | 13.42 | 24.71 | 228.40 | 12.34 | 4.65 | 4.56 | 1.90 |
 
-A-5 is the slowest full-pipeline case in this baseline (2.57 executions/sec), and its
-217.60 ms layout-build stage is the dominant layout cost. This identifies a measurement
+A-5 is the slowest full-pipeline case in this baseline (3.12 executions/sec), and its
+228.40 ms layout-build stage is the dominant layout cost. This identifies a measurement
 lead; it is not permission to bypass the implementation-plan spine for an optimization.
 
 ## Cohort-A memory
@@ -87,13 +91,13 @@ while the DOM, text buffers, and backend were alive.
 
 | Fixture | DOM estimate bytes | Taffy estimate bytes | Glyph estimate bytes | JS heap bytes | RSS bytes (measured) | Peak RSS bytes (measured) | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| A-1 | 6,225,981 | 6,936,032 | 68,563 | 0 | 37,990,400 | 37,994,496 | 36.234 |
-| A-2 | 368,644 | 414,912 | 22,012 | 0 | 10,166,272 | 10,170,368 | 9.699 |
-| A-3 | 3,003,102 | 6,221,928 | 56,581 | 0 | 38,866,944 | 38,871,040 | 37.070 |
-| A-4 | 3,320,827 | 4,911,120 | 43,004 | 0 | 21,786,624 | 21,876,736 | 20.863 |
-| A-5 | 3,282,189 | 5,178,400 | 218,147 | 0 | 38,387,712 | 38,391,808 | 36.613 |
+| A-1 | 6,225,989 | 5,287,136 | 3,674 | 0 | 38,096,896 | 38,100,992 | 36.336 |
+| A-2 | 368,652 | 315,840 | 13,724 | 0 | 10,076,160 | 10,080,256 | 9.613 |
+| A-3 | 3,003,110 | 4,748,520 | 152 | 0 | 38,961,152 | 38,965,248 | 37.160 |
+| A-4 | 3,320,835 | 3,736,080 | 228 | 0 | 21,700,608 | 21,852,160 | 20.840 |
+| A-5 | 3,282,197 | 3,947,296 | 4,059 | 0 | 38,240,256 | 38,244,352 | 36.473 |
 
-The highest measured peak is A-3 at 38,871,040 bytes (37.070 MiB). This is a desktop
+The highest measured peak is A-3 at 38,965,248 bytes (37.160 MiB). This is a desktop
 baseline only. Estimates must not be added to RSS or presented as an allocator-exact
 breakdown. JavaScript heap is zero because this pipeline does not instantiate a runtime
 (`js_runtime_present: false`), not because script memory was measured and found negligible.
@@ -118,7 +122,7 @@ foreach ($fixture in $fixtures) {
     & $shell --mem (Join-Path $fixture.FullName "index.html")
 }
 Get-Item -LiteralPath "inoda-desktop/target/release/inoda-desktop.exe"
-Get-Item -LiteralPath "inoda-desktop/target/release/deps/libinoda_core-*.rlib"
+Get-ChildItem -Path "inoda-desktop/target/release/deps" -Filter "libinoda_core-*.rlib" | Select-Object FullName,Length
 ```
 
 Do not compare these numbers with debug runs or with a different host without recording a

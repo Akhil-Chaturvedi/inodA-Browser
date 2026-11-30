@@ -287,7 +287,8 @@ mod tests {
         let span_id = find_node(&doc, "span").expect("Span node should exist");
         let span_computed = match doc.nodes.get(span_id).unwrap() {
             crate::dom::Node::Element(d) => &d.computed,
-            crate::dom::Node::Text(_) => panic!("Expected element"),
+            crate::dom::Node::Text(_) | crate::dom::Node::Comment(_)
+            | crate::dom::Node::Doctype(_) => panic!("Expected element"),
             crate::dom::Node::Root(_) => panic!("Expected element"),
         };
 
@@ -370,8 +371,8 @@ mod tests {
         // Apply styles (including inline)
         let stylesheet = css::StyleSheet::default();
         css::compute_styles(&mut doc, &stylesheet);
-        
-        let node_id = doc.first_child_of(doc.root_id).unwrap();
+
+        let node_id = find_node(&doc, "div").unwrap();
         
         if let Some(crate::dom::Node::Element(data)) = doc.nodes.get(node_id) {
             // width should be 100px
@@ -404,9 +405,10 @@ mod tests {
         println!("Taffy Tree for doc.root_id:");
         taffy::print_tree(&doc.taffy_tree, root_taffy_node);
         
-        let children = doc.taffy_tree.children(root_taffy_node).unwrap();
-        assert!(!children.is_empty(), "Root should have children in Taffy");
-        let span_taffy = children[0];
+        let span_taffy = match doc.nodes.get(find_node(&doc, "span").unwrap()) {
+            Some(crate::dom::Node::Element(d)) => d.taffy_node.expect("span has no taffy node"),
+            _ => panic!("span is not an element"),
+        };
         let style = doc.taffy_tree.style(span_taffy).unwrap();
         
         // Should be normalized to Block
@@ -425,7 +427,7 @@ mod tests {
         
         css::compute_styles(&mut doc, &stylesheet);
         
-        let div_id = doc.first_child_of(doc.root_id).unwrap();
+        let div_id = find_node(&doc, "div").unwrap();
         if let crate::dom::Node::Element(data) = doc.nodes.get(div_id).unwrap() {
             assert_eq!(data.classes.split_whitespace().count(), 3);
             assert_eq!(data.computed.display, crate::dom::DisplayKeyword::Flex);
@@ -444,7 +446,7 @@ mod tests {
         doc.root_font_size = 20.0; // Set root font size to 20px
         let stylesheet = css::StyleSheet::default();
         css::compute_styles(&mut doc, &stylesheet);
-        let div_id = doc.first_child_of(doc.root_id).unwrap();
+        let div_id = find_node(&doc, "div").unwrap();
         if let crate::dom::Node::Element(data) = doc.nodes.get(div_id).unwrap() {
             // 2rem = 2 * 20px = 40px
             assert_eq!(data.computed.font_size, 40.0, "rem should resolve against root_font_size");
@@ -462,7 +464,7 @@ mod tests {
         let mut stylesheet = css::StyleSheet::default();
         css::append_stylesheet("a:hover { color: red; }", &mut stylesheet);
         css::compute_styles(&mut doc, &stylesheet);
-        let a_id = doc.first_child_of(doc.root_id).unwrap();
+        let a_id = find_node(&doc, "a").unwrap();
         if let crate::dom::Node::Element(data) = doc.nodes.get(a_id).unwrap() {
             assert_ne!(
                 data.computed.color,
@@ -483,7 +485,7 @@ mod tests {
         let mut stylesheet = css::StyleSheet::default();
         css::append_stylesheet("div { width: 50%; }", &mut stylesheet);
         css::compute_styles(&mut doc, &stylesheet);
-        let div_id = doc.first_child_of(doc.root_id).unwrap();
+        let div_id = find_node(&doc, "div").unwrap();
         if let crate::dom::Node::Element(data) = doc.nodes.get(div_id).unwrap() {
             assert_eq!(data.computed.width, crate::dom::StyleValue::Percent(50.0));
         } else {
@@ -522,7 +524,7 @@ mod tests {
         // every element after it nested inside the style element until an unrelated
         // end tag walked back up.
         let doc = html::parse_html("<body><style>x{}</style><p>hi</p><div>d</div></body>");
-        let body_id = doc.first_child_of(doc.root_id).unwrap();
+        let body_id = find_node(&doc, "body").unwrap();
         let style_id = doc.first_child_of(body_id).unwrap();
         let p_id = doc.next_sibling_of(style_id).unwrap();
         assert_eq!(
@@ -663,8 +665,8 @@ mod tests {
         );
 
         // Absolute children must NOT affect parent sizing.
-        // Resolve parent: root -> first_child -> element.taffy_node -> Taffy NodeId
-        let parent_dom_id = doc.first_child_of(doc.root_id).expect("parent div");
+        // Resolve parent: the outer div (first div in the tree).
+        let parent_dom_id = find_node(&doc, "div").expect("parent div");
         let parent_taffy_id = match doc.nodes.get(parent_dom_id) {
             Some(crate::dom::Node::Element(d)) => d.taffy_node.expect("parent has no taffy node"),
             _ => panic!("parent is not an element"),

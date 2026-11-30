@@ -12,7 +12,9 @@
 //! glyph slices to allow for hardware-accelerated backends without
 //! CPU-side font-shaping dependencies. Ordinary children accumulate their DOM
 //! parent origin; absolute children resolve against the nearest positioned
-//! ancestor, matching `layout::dump_layout`.
+//! ancestor, matching `layout::dump_layout`. Comment, doctype, and
+//! `<template>` subtrees draw nothing: comments and doctypes have no render
+//! arm, and templates are inert per spec.
 
 use cosmic_text::Buffer;
 use std::collections::HashMap;
@@ -83,6 +85,12 @@ pub fn draw_layout_tree<R: RendererBackend>(
                 Some(crate::dom::Node::Element(data)) => {
                     // Skip display:none elements and their entire subtree
                     if data.computed.display == crate::dom::DisplayKeyword::None {
+                        continue;
+                    }
+
+                    // Template contents are inert per spec: draw nothing for
+                    // the template element or its subtree.
+                    if &*data.tag_name == "template" {
                         continue;
                     }
 

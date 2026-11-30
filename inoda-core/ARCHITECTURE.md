@@ -8,7 +8,8 @@ This document describes the data flow and module boundaries inside `inoda-core`.
 HTML string
   |
   v
-html::parse_html()          -- html5gum tokenizer + local DOM rules (not WHATWG tree builder)
+html::parse_html()          -- html5ever 0.40 WHATWG tree construction, streamed
+                               into the arena through a TreeSink
   |                            <style> tag mutations set document.styles_dirty = true
   v
 css::compute_styles()       -- iterative stack-based traversal (no recursion),
@@ -243,9 +244,34 @@ The current architecture is tailored for embedded Linux / HMI devices with 64+ M
 
 ## HTML parsing
 
-The HTML module iterates `html5gum` tokens in a loop. `StartTag` tokens create `ElementData` nodes and append them under `current_parent`. `EndTag` tokens walk `current_parent` back up to the matching ancestor to reconcile the tree state if nesting is malformed. Byte slices are validated as UTF-8 directly without allocating through `String::from_utf8_lossy`. After parsing completes, `doc.dirty` is set to `true` to ensure the caller-driven pipeline re-runs layout on the first frame.
+`html::parse_html` runs html5ever 0.40's WHATWG tree-construction algorithm
+against the arena `Document` through a `TreeSink` implementation
+(`html/sink.rs`). Tokens stream directly into the arena; there is no
+intermediate tree. `Handle` is the arena `NodeId`, `Output` is `Document`, and
+all sink methods operate on a `RefCell<Document>` because the tree builder
+holds `&self`. This gives spec tree construction on arbitrary untrusted pages:
+implied `<html>`/`<head>`/`<body>`/`<tbody>`, foster parenting, the adoption
+agency algorithm, `<li>`/`<p>` scoping, and raw-text elements.
 
-Content inside `<script>` and `<style>` is accumulated as raw text. The matching closing tag exits the raw state. `<style>` content is parsed immediately into `document.stylesheet` via `css::append_stylesheet()`.
+Adjacent sibling text nodes are concatenated per spec (spec: inserting
+characters appends to the last text child), so node counts differ from the
+retired html5gum builder. Comments are stored as `Node::Comment` and the
+doctype as `Node::Doctype` (a child of the arena root); both are visible in
+`--dump-dom` but have no layout or render behavior. `<template>` contents are
+parsed as the template element's own children and skipped by layout and
+rendering (inert per spec); dumps still show them.
+
+Attribute caps are enforced at the sink: first 32 attributes win
+(`MAX_ATTRIBUTES`), values truncate at 16 KB on a char boundary
+(`MAX_ATTRIBUTE_VALUE_LEN`), and duplicate attribute names keep the first
+occurrence (the tokenizer reports the parse error; the sink keeps first).
+Element names are kept in a parse-lifetime side table keyed by `NodeId` so
+`elem_name` can report the real namespace (foreign content such as SVG/MathML
+is tree-built correctly even though the arena stores HTML-namespace local
+names); the table is dropped by `finish`. Quirks mode and parse errors are
+accepted and ignored for now (no quirks CSS; the host error channel is plan
+task 1.14). After `finish()`, style-element text is collected in document
+order into `document.stylesheet` via `css::append_stylesheet()`.
 
 ## Thread safety
 

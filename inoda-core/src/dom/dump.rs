@@ -3,8 +3,9 @@
 //! The output reflects the current arena, not the original source bytes. Class
 //! and recognized inline-style declarations are reconstructed from their
 //! dedicated fields, but stored `class`/`style` attributes take precedence so
-//! setAttribute state is not serialized twice. Comments and doctypes have no
-//! DOM representation. Indentation is bounded for pathological nesting and a
+//! setAttribute state is not serialized twice. Comments and doctypes are
+//! serialized like browser `outerHTML` (raw comment data, `<!DOCTYPE name
+//! [PUBLIC|SYSTEM ids]>`). Indentation is bounded for pathological nesting and a
 //! hard output cap prevents unbounded diagnostic allocation. JSON output uses
 //! `index:generation` node IDs so style and layout dumps can be joined without
 //! depending on arena allocation order.
@@ -83,6 +84,33 @@ pub fn dump_dom(document: &Document) -> String {
                         stack.push(DumpEvent::Close(node_id, depth));
                         push_children(document, node_id, depth + 1, &mut stack);
                     }
+                }
+                Some(Node::Comment(comment)) => {
+                    indent(&mut output, depth);
+                    output.push_str("<!--");
+                    output.push_str(&comment.text);
+                    output.push_str("-->\n");
+                }
+                Some(Node::Doctype(doctype)) => {
+                    indent(&mut output, depth);
+                    output.push_str("<!DOCTYPE ");
+                    output.push_str(doctype.name.as_deref().unwrap_or(""));
+                    match (&doctype.public_id, &doctype.system_id) {
+                        (Some(public), Some(system)) => {
+                            output.push_str(" PUBLIC \"");
+                            output.push_str(public);
+                            output.push_str("\" \"");
+                            output.push_str(system);
+                            output.push('"');
+                        }
+                        (None, Some(system)) => {
+                            output.push_str(" SYSTEM \"");
+                            output.push_str(system);
+                            output.push('"');
+                        }
+                        _ => {}
+                    }
+                    output.push_str(">\n");
                 }
                 Some(Node::Root(_)) => {
                     push_children(document, node_id, depth, &mut stack);
@@ -218,6 +246,12 @@ pub fn dump_styles(document: &Document) -> String {
                 push_json_string(&mut output, &text.text);
                 output.push_str(",\"styles\":");
                 push_text_style(&mut output, &text.computed);
+            }
+            Node::Comment(_) => {
+                output.push_str(",\"kind\":\"comment\",\"styles\":{}");
+            }
+            Node::Doctype(_) => {
+                output.push_str(",\"kind\":\"doctype\",\"styles\":{}");
             }
         }
         output.push('}');
@@ -514,9 +548,11 @@ mod tests {
             "<div id=\"a&amp;b&quot;c&lt;d&gt;e\" class=\"x&amp;y\">5 &lt; 6 &amp; 7 &gt; 4<br></div>",
         );
         let dump = dump_dom(&document);
+        // The implied html/head/body wrappers now surround the fragment; the
+        // assertion covers the fragment's own escaping and structure.
         assert_eq!(
             dump,
-            "<div id=\"a&amp;b&quot;c&lt;d&gt;e\" class=\"x&amp;y\">\n  5 &lt; 6 &amp; 7 &gt; 4\n  <br>\n</div>\n"
+            "<html>\n  <head>\n  </head>\n  <body>\n    <div id=\"a&amp;b&quot;c&lt;d&gt;e\" class=\"x&amp;y\">\n      5 &lt; 6 &amp; 7 &gt; 4\n      <br>\n    </div>\n  </body>\n</html>\n"
         );
     }
 
@@ -524,9 +560,11 @@ mod tests {
     fn dump_reconstructs_recognized_inline_styles() {
         let document =
             html::parse_html("<p style=\"color: red; width: 25%; unsupported: value\">x</p>");
-        assert_eq!(
-            dump_dom(&document),
-            "<p style=\"color:#ff0000;width:25%\">\n  x\n</p>\n"
+        assert!(
+            dump_dom(&document).contains(
+                "<p style=\"color:#ff0000;width:25%\">\n      x\n    </p>\n"
+            ),
+            "unrecognized inline declarations must be dropped and recognized ones serialized"
         );
     }
 
@@ -552,7 +590,12 @@ mod tests {
 
     #[test]
     fn dump_caps_indentation_for_deep_trees() {
-        const DEPTH: usize = 20_048;
+        // Depth 2,048 stays far past the 64-indent cap while keeping the
+        // debug-build parse time bounded: the spec tree builder scans the
+        // open-element stack per token, so pathological depth is quadratic
+        // in a way the retired linear builder was not (measured 107s vs 6.8s
+        // at depth 8192 during task 1.1).
+        const DEPTH: usize = 2_048;
         let mut source = "<div>".repeat(DEPTH);
         source.push('x');
         source.push_str(&"</div>".repeat(DEPTH));

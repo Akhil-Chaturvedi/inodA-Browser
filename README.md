@@ -15,7 +15,7 @@ inodA-Browser/
 
 The engine library. It handles:
 
-- HTML parsing (html5gum tokenizer plus local DOM rules; not a WHATWG tree builder, single-pass into a generational arena DOM)
+- HTML parsing (html5ever 0.40 WHATWG tree construction, streamed into a generational arena DOM through a TreeSink)
 - CSS parsing and style computation (specificity, inheritance, shorthand expansion, cascade)
 - Flexbox/Grid layout (via the Taffy crate)
 - 2D rendering (via an abstract backend trait implemented by the host)
@@ -40,7 +40,7 @@ For deterministic shaping, the shell starts with an empty font database and load
 
 ## Current state
 
-HTML is tokenized via `html5gum` and built into an intrusive linked-list arena DOM (`generational_arena`); tree shape follows engine-local rules, not the full HTML parsing algorithm used in major browsers. Each node stores parent, child, and sibling pointers directly for O(1) traversal and mutation. Tag names for standard HTML elements are interned as `DefaultAtom`; custom element names use a heap-allocated `String` variant (`LocalName`) to avoid exhausting the global intern pool.
+HTML is parsed with html5ever's WHATWG tree-construction algorithm (the spec algorithm major browsers use: implied elements, foster parenting, adoption agency, `<li>`/`<p>` scoping) and built directly into an intrusive linked-list arena DOM (`generational_arena`) through a `TreeSink`. Each node stores parent, child, and sibling pointers directly for O(1) traversal and mutation. Tag names for standard HTML elements are interned as `DefaultAtom`; custom element names use a heap-allocated `String` variant (`LocalName`) to avoid exhausting the global intern pool.
 
 CSS selectors are pre-parsed into ASTs and distributed into hash-map buckets keyed by tag (`DefaultAtom`), class (`String`), and ID (`String`) for sublinear lookup. Class and ID bucket keys are not interned because they are uncontrolled user input; frameworks like Tailwind and CSS-in-JS generate thousands of randomized class names per session, and interning them as `DefaultAtom` would grow the global pool permanently. Property names in parsed `Declaration` objects use a typed `PropertyName` enum covering all supported properties, making cascade property matching an integer comparison rather than a string deref. Layout-critical keywords (e.g. `display: flex`) resolve to local enums (`DisplayKeyword`, `FlexDirectionKeyword`, etc.) during the cascade to eliminate per-frame string matching in the layout engine. Combinators (`>`, space, `+`, `~`) are evaluated by walking arena parent and sibling pointers. Attribute selectors (`[attr]`, `[attr=value]`) are matched against `ElementData::attributes`. Property values are parsed into typed `StyleValue` enums during cascade.
 

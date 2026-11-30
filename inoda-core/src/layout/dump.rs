@@ -30,6 +30,7 @@ pub fn dump_layout(document: &Document, buffers: &HashMap<NodeId, Buffer>) -> St
         let taffy_node = match node {
             Node::Element(element) => element.taffy_node,
             Node::Text(text) => text.taffy_node,
+            Node::Comment(_) | Node::Doctype(_) => None,
             Node::Root(root) => root.taffy_node,
         };
         let layout = taffy_node.and_then(|id| document.taffy_tree.layout(id).ok());
@@ -61,6 +62,8 @@ pub fn dump_layout(document: &Document, buffers: &HashMap<NodeId, Buffer>) -> St
                 output.push_str(",\"kind\":\"text\",\"text\":");
                 push_json_string(&mut output, &text.text);
             }
+            Node::Comment(_) => output.push_str(",\"kind\":\"comment\""),
+            Node::Doctype(_) => output.push_str(",\"kind\":\"doctype\""),
         }
 
         output.push_str(",\"box\":");

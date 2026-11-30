@@ -12,14 +12,14 @@ Early development. The engine can parse simple pages, apply stylesheets, lay out
 
 | Crate                | Version | Purpose                                           |
 |----------------------|---------|---------------------------------------------------|
-| `html5gum`           | 0.5     | Streaming HTML tokenizer                          |
+| `html5ever`          | 0.40    | WHATWG HTML5 tree construction (tokened into the arena via `TreeSink`) |
 | `cssparser`          | 0.36    | Mozilla CSS tokenizer (same one Servo uses)       |
 | `cosmic-text`        | 0.12    | Font shaping and wrapped text measurement         |
 | `taffy`              | 0.15    | Flexbox, Grid, and block layout solver (floats/clear and RTL supported by the solver; not yet parsed from CSS) |
 | `rquickjs`           | git-pinned | QuickJS JavaScript engine bindings (vendored engine: quickjs-ng 0.17.0) |
 | `generational-arena` | 0.2     | Generational index arena for the DOM              |
-| `string_cache`       | 0.9     | Atom string interning for HTML tag names          |
-| `phf`                | 0.11    | Compile-time HTML tag-name set for `LocalName`    |
+| `string_cache`       | 0.11    | Atom string interning for HTML tag names          |
+| `phf`                | 0.14    | Compile-time HTML tag-name set for `LocalName`    |
 | `criterion`          | 0.5     | (dev) Benchmark harness for cascade / layout / JS |
 
 ## Module overview
@@ -29,7 +29,8 @@ src/
   lib.rs -- crate root, re-exports modules, integration tests
   dom/mod.rs -- generational arena DOM: Document, Node, ElementData, TextData, ComputedStyle, TextComputedStyle
   dom/dump.rs -- iterative HTML and per-node computed-style JSON diagnostics
-  html/mod.rs -- html5gum token loop, streams HTML into the arena
+   html/mod.rs -- public parse_html; drives the html5ever tree builder
+   html/sink.rs -- TreeSink implementation over the arena Document
   hal.rs -- versioned HostHal/StorageHal traits and validating Viewport value
   session.rs -- session snapshot data model and non-persistent MemoryStorage
   css/mod.rs -- CSS parser, specificity, cascade, inheritance, shorthand expansion
@@ -49,7 +50,7 @@ src/
 
 ### dom
 
-`generational_arena::Arena<Node>` indexed by `generational_arena::Index` (aliased as `NodeId`). Nodes are `Element(ElementData)`, `Text(TextData)`, or `Root(RootData)`. The tree is wired as an intrusive linked list: each node stores `first_child`, `last_child`, `next_sibling`, `prev_sibling`, and `parent` pointers directly, giving O(1) traversal and mutation without allocating child vectors.
+`generational_arena::Arena<Node>` indexed by `generational_arena::Index` (aliased as `NodeId`). Nodes are `Element(ElementData)`, `Text(TextData)`, `Comment(CommentData)`, `Doctype(DoctypeData)`, or `Root(RootData)`. The tree is wired as an intrusive linked list: each node stores `first_child`, `last_child`, `next_sibling`, `prev_sibling`, and `parent` pointers directly, giving O(1) traversal and mutation without allocating child vectors. Comments and doctypes never have children and are skipped by layout and rendering.
 
 Tag names are stored as `LocalName`, which is either `Standard(DefaultAtom)` for known HTML elements (interned, pointer-equality comparison) or `Custom(String)` for custom element names. Known tags are resolved with a compile-time `phf` set (callers must pass ASCII-lowercase names, as the tokenizer and `createElement` already do). This prevents unbounded growth of the global intern pool from arbitrary names passed through `document.createElement`.
 
@@ -65,13 +66,13 @@ Attribute keys and values are stored as `String`. To prevent OOM attacks from un
 - `styles_dirty: bool` -- tracks if `<style>` tags were added or removed, triggering a clean stylesheet rebuild. Individual nodes also bear `styles_dirty` markers to skip cascade matching on unchanged subtrees.
 - `dead_nodes: Vec<NodeId>` -- iterative deletion queue used by `remove_node` and batched by `collect_garbage()`.
 
-Node deletion is iterative (queue-based) to avoid stack overflow on deeply nested trees. `dump_dom()` likewise uses an explicit event stack to serialize the current arena as indented HTML; it escapes text and attribute values, reconstructs `class`/inline-style storage only when no stored attribute already occupies that name, bounds indentation depth, and enforces a hard output cap. It is a diagnostic view of arena state, not a byte-faithful copy of the input HTML (see `dom/dump.rs` tests). `dump_styles()` emits document-order JSON for every root, element, and text node: elements include every retained `ComputedStyle` field, text nodes include inherited font size and color, and `index:generation` IDs plus parent IDs support scripted joins with layout output. `Document::estimate_memory_bytes()` estimates arena and owned DOM allocations without platform APIs; selector/atom internals and allocator overhead are excluded.
+Node deletion is iterative (queue-based) to avoid stack overflow on deeply nested trees. `dump_dom()` likewise uses an explicit event stack to serialize the current arena as indented HTML; it escapes text and attribute values, shows comments and the doctype like browser serialization, reconstructs `class`/inline-style storage only when no stored attribute already occupies that name, bounds indentation depth, and enforces a hard output cap. It is a diagnostic view of arena state, not a byte-faithful copy of the input HTML (see `dom/dump.rs` tests). `dump_styles()` emits document-order JSON for every root, element, text, comment, and doctype node: elements include every retained `ComputedStyle` field, text nodes include inherited font size and color, and `index:generation` IDs plus parent IDs support scripted joins with layout output. `Document::estimate_memory_bytes()` estimates arena and owned DOM allocations without platform APIs; selector/atom internals and allocator overhead are excluded.
 
 ### html
 
-Streams `html5gum` tokens into the arena in a single pass. This is a tokenizer-driven builder with local tag-closing rules — it is **not** a WHATWG HTML tree builder, so complex parsing edge cases will not match full browsers. Byte slices are validated with `std::str::from_utf8` directly, avoiding intermediate `String` allocations.
+Runs html5ever 0.40's WHATWG HTML tree-construction algorithm against the arena through a `TreeSink` (`html/sink.rs`); tokens stream directly into arena nodes with no intermediate tree. This is the spec algorithm used by major browsers: implied `<html>`/`<head>`/`<body>`/`<tbody>` elements, foster parenting, the adoption agency algorithm for misnested formatting, `<li>`/`<p>` scoping, and raw-text `<script>`/`<style>`/`<noscript>` handling all follow the HTML standard. Adjacent sibling text nodes are concatenated per spec.
 
-Content inside `<script>` and `<style>` is accumulated as raw text via an `inside_raw_tag` state variable. The matching closing tag exits this state. Text from `<style>` elements is parsed immediately into `document.stylesheet` via `css::append_stylesheet()`. If an `EndTag` does not match the `current_parent`, the parser walks up the ancestor chain to find a match and reconciles the tree state.
+Comments are stored as `Node::Comment` and the doctype as `Node::Doctype`; both appear in `--dump-dom`. `<template>` contents are parsed as the template element's own children and are inert: layout and rendering skip the subtree, while dumps still show it. Attribute caps are enforced at the sink (32 attributes per element, 16 KB per value, first occurrence wins for duplicates). `<style>` text is collected in document order after parsing into `document.stylesheet` via `css::append_stylesheet()`. Known limitations: quirks mode and parse errors are accepted but not surfaced (host error channel is plan task 1.14), and foreign content (`<svg>`/`<math>`) is stored as HTML-namespace local names without namespace-aware CSS or attribute semantics.
 
 ### css
 

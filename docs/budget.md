@@ -1,24 +1,32 @@
 # Budget baseline
 
-Phase-0 baseline for plan task 0.15. These are host measurements, not claims about
-unmeasured on-target performance or memory use.
+Phase-0 baseline for plan task 0.15, refreshed for the task-1.1 parser swap.
+These are host measurements, not claims about unmeasured on-target performance
+or memory use.
 
 ## Provenance
 
-- **Source commit:** `5f21a3d7be9c8642277e6bab1d411c7625546932` (post-review refresh).
+- **Source state:** task-1.1 working tree (html5ever 0.40.1 parser swap; parent
+  commit `c8c252b3`; content is exactly the task-1.1 commit).
 - **Measurement date:** 2026-11-30, local time.
 - **Host:** Microsoft Windows 10 Pro.
 - **Toolchain:** `rustc 1.93.1 (01f6ddf75 2026-02-11)`.
 - **Build:** `cargo build --release --manifest-path inoda-desktop/Cargo.toml --config profile.release.debug=0`.
-- **Method:** one warm `--perf` run and a separate `--mem` process per fixture. Performance
-  runs were sequential. Each execution-rate loop ran for two seconds after the warm run,
-  with complete fresh-DOM parse/style/layout/draw iterations and only the bundled font
-  database shared. Memory collection is opt-in for `--mem` and is excluded from `--perf`.
-  Tables round timings to 0.01 ms and rates to 0.01; byte sizes and counters are exact.
+- **Method:** one warm `--perf` pass over the five cohort-A fixtures in sequence,
+  repeated for three passes, plus a separate `--mem` process per fixture. Per-stage
+  timing cells record the median of the three passes; execution-rate cells record the
+  median rate with its median steady runs/elapsed. Medians are taken per quantity, so
+  stage cells do not sum to the total cell and runs/elapsed do not recompute to the
+  recorded rate. Byte sizes, counters, and DOM/Taffy estimates are deterministic across
+  passes and recorded exactly. Each pass's execution loop ran for two seconds after the
+  warm run, with complete fresh-DOM parse/style/layout/draw iterations and only the
+  bundled font database shared. Memory collection is opt-in for `--mem` and is excluded
+  from `--perf`. Tables round timings to 0.01 ms and rates to 0.01; byte sizes and
+  counters are exact.
 
-This refresh supersedes the earlier task-0.17 baseline after viewport glyph culling,
-opt-in memory instrumentation, and the corrected Taffy cache estimate. The prior
-measurements remain in Git history, not in this table.
+This refresh supersedes the task-0.15 baseline (last refreshed at commit `5f21a3d`)
+after the html5ever parser swap and the `string_cache` 0.11 / `phf` 0.14 bumps. The
+prior measurements remain in Git history, not in this table.
 
 **Provenance labels:** `measured` means observed from an artifact, command, or OS API.
 `estimate` means a formula or target-envelope assumption with documented exclusions.
@@ -40,13 +48,16 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 5,724,672 | 5.460 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-f9a31aabfbbb4284.rlib` | 3,870,122 | 3.691 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,215,168 | 5.927 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-29449814a1024c0e.rlib` | 4,017,292 | 3.831 | measured file size |
 
-The `.rlib` and `.exe` are alternative artifacts, not additive sizes: the desktop
-executable already links the engine. The three embedded font files total 1,301,256 bytes
-and are already included in the executable; see `inoda-desktop/fonts/provenance.json`.
-These Windows release sizes do not predict the final embedded binary size.
+Compared with the previous baseline, the executable grew by 490,496 bytes (8.6%) and the
+engine rlib by 147,170 bytes (3.8%): html5ever/markup5ever/tendril/web_atoms replaced
+html5gum, and `string_cache` 0.11 / `phf` 0.14 replaced 0.9/0.11. The `.rlib` and `.exe`
+are alternative artifacts, not additive sizes: the desktop executable already links the
+engine. The three embedded font files total 1,301,256 bytes and are already included in
+the executable; see `inoda-desktop/fonts/provenance.json`. These Windows release sizes
+do not predict the final embedded binary size.
 
 ## Cohort-A performance
 
@@ -54,15 +65,17 @@ These Windows release sizes do not predict the final embedded binary size.
 
 | Fixture | Source bytes (measured) | DOM nodes (measured) | Warm total ms (measured) | Executions/sec (measured) | Steady runs / elapsed ms | Glyph estimate bytes (estimate) |
 |---|---:|---:|---:|---:|---:|---:|
-| A-1 Wikipedia feature phone | 346,287 | 4,294 | 272.76 | 5.67 | 12 / 2,116.81 | 3,674 |
-| A-2 Hacker News thread | 6,325 | 258 | 76.24 | 98.98 | 198 / 2,000.31 | 13,724 |
-| A-3 lobste.rs thread | 111,615 | 3,837 | 291.09 | 3.65 | 9 / 2,465.69 | 152 |
-| A-4 GitHub repository | 317,955 | 3,060 | 286.17 | 16.44 | 33 / 2,006.91 | 228 |
-| A-5 Hindi Wikipedia | 317,123 | 3,206 | 692.89 | 3.12 | 7 / 2,242.20 | 4,059 |
+| A-1 Wikipedia feature phone | 346,287 | 4,313 | 252.61 | 4.29 | 9 / 2,095.60 | 22,717 |
+| A-2 Hacker News thread | 6,325 | 266 | 15.30 | 80.49 | 161 / 2,000.32 | 13,724 |
+| A-3 lobste.rs thread | 111,615 | 3,833 | 184.08 | 5.63 | 12 / 2,130.24 | 152 |
+| A-4 GitHub repository | 317,955 | 3,077 | 162.35 | 6.36 | 13 / 2,042.71 | 10,734 |
+| A-5 Hindi Wikipedia | 317,123 | 3,222 | 394.65 | 2.57 | 6 / 2,338.12 | 25,791 |
 
 `execs_per_sec` is a warm-font full-pipeline rate, not a frame rate or an interaction
 latency. Warm total includes file read, font initialization, parse, style, layout, final
-shaping, and render. It excludes opt-in memory instrumentation.
+shaping, and render. It excludes opt-in memory instrumentation. DOM node counts moved
+slightly (+19 A-1, +8 A-2, -4 A-3, +17 A-4, +16 A-5): implied elements and comment /
+doctype nodes offset spec text-node concatenation.
 
 ### Warm-run stage timings
 
@@ -72,14 +85,21 @@ shape is the resolved-width `shape_until_scroll` pass.
 
 | Fixture | Read | Parse | Style | Layout build | Solver | Final shape | Render | Font init |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| A-1 | 116.42 | 25.01 | 25.84 | 80.51 | 12.38 | 4.81 | 4.82 | 2.72 |
-| A-2 | 59.75 | 1.27 | 0.26 | 2.34 | 0.63 | 0.14 | 8.99 | 2.84 |
-| A-3 | 104.37 | 12.54 | 4.41 | 133.96 | 22.62 | 6.99 | 4.13 | 2.02 |
-| A-4 | 212.36 | 16.05 | 6.29 | 36.64 | 5.91 | 2.48 | 4.68 | 1.72 |
-| A-5 | 402.72 | 13.42 | 24.71 | 228.40 | 12.34 | 4.65 | 4.56 | 1.90 |
+| A-1 | 0.74 | 33.48 | 34.17 | 148.97 | 16.87 | 5.89 | 14.49 | 1.96 |
+| A-2 | 0.40 | 2.17 | 0.32 | 2.95 | 0.59 | 0.17 | 6.80 | 1.86 |
+| A-3 | 0.42 | 17.67 | 4.00 | 125.26 | 16.62 | 7.43 | 4.20 | 1.74 |
+| A-4 | 0.55 | 24.79 | 10.77 | 100.77 | 15.34 | 2.26 | 8.85 | 1.73 |
+| A-5 | 0.81 | 24.19 | 29.19 | 303.41 | 15.53 | 4.22 | 14.28 | 1.61 |
 
-A-5 is the slowest full-pipeline case in this baseline (3.12 executions/sec), and its
-228.40 ms layout-build stage is the dominant layout cost. This identifies a measurement
+Parse time regressed on every fixture relative to the previous baseline (A-1
+25.01 -> 33.48 ms, A-2 1.27 -> 2.17 ms, A-3 12.54 -> 17.67 ms, A-4 16.05 -> 24.79 ms,
+A-5 13.42 -> 24.19 ms), and style time rose with the larger cascaded trees (A-1
+25.84 -> 34.17 ms). The plan anticipates the parse regression: the spec tree builder
+allocates more than the minimal builder and buffers input through tendril. The
+regression is recorded here, not gated; parser CPU only matters on-target (the Lexbor
+swap note in `plans/alternatives-research.md` covers that path). A-5 remains the
+slowest full-pipeline case in this baseline (2.57 executions/sec), and its
+303.41 ms layout-build stage is the dominant layout cost. This identifies a measurement
 lead; it is not permission to bypass the implementation-plan spine for an optimization.
 
 ## Cohort-A memory
@@ -91,16 +111,20 @@ while the DOM, text buffers, and backend were alive.
 
 | Fixture | DOM estimate bytes | Taffy estimate bytes | Glyph estimate bytes | JS heap bytes | RSS bytes (measured) | Peak RSS bytes (measured) | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| A-1 | 6,225,989 | 5,287,136 | 3,674 | 0 | 38,096,896 | 38,100,992 | 36.336 |
-| A-2 | 368,652 | 315,840 | 13,724 | 0 | 10,076,160 | 10,080,256 | 9.613 |
-| A-3 | 3,003,110 | 4,748,520 | 152 | 0 | 38,961,152 | 38,965,248 | 37.160 |
-| A-4 | 3,320,835 | 3,736,080 | 228 | 0 | 21,700,608 | 21,852,160 | 20.840 |
-| A-5 | 3,282,197 | 3,947,296 | 4,059 | 0 | 38,240,256 | 38,244,352 | 36.473 |
+| A-1 | 6,327,075 | 5,299,744 | 22,717 | 0 | 45,084,672 | 45,088,768 | 43.000 |
+| A-2 | 385,343 | 325,504 | 13,724 | 0 | 10,506,240 | 10,510,336 | 10.023 |
+| A-3 | 3,150,070 | 4,742,240 | 152 | 0 | 39,493,632 | 39,497,728 | 37.672 |
+| A-4 | 3,561,487 | 3,643,848 | 10,734 | 0 | 31,735,808 | 31,739,904 | 30.270 |
+| A-5 | 3,439,549 | 3,956,136 | 25,791 | 0 | 44,322,816 | 44,326,912 | 42.273 |
 
-The highest measured peak is A-3 at 38,965,248 bytes (37.160 MiB). This is a desktop
-baseline only. Estimates must not be added to RSS or presented as an allocator-exact
-breakdown. JavaScript heap is zero because this pipeline does not instantiate a runtime
-(`js_runtime_present: false`), not because script memory was measured and found negligible.
+The highest measured peak is A-1 at 45,088,768 bytes (43.000 MiB), up from the previous
+37.160 MiB (A-3): spec parsing renders substantially more of A-1 than the retired
+builder did (see the cohort-A acceptance re-baseline in the task-1.1 log), so more DOM,
+text buffers, and glyphs are alive at draw time. This is a desktop baseline only.
+Estimates must not be added to RSS or presented as an allocator-exact breakdown.
+JavaScript heap is zero because this pipeline does not instantiate a runtime
+(`js_runtime_present: false`), not because script memory was measured and found
+negligible.
 
 DOM-estimate exclusions include selector/atom internals and allocator overhead.
 Taffy-estimate exclusions include private SlotMap spare capacity, grid/detail allocations,
@@ -125,6 +149,8 @@ Get-Item -LiteralPath "inoda-desktop/target/release/inoda-desktop.exe"
 Get-ChildItem -Path "inoda-desktop/target/release/deps" -Filter "libinoda_core-*.rlib" | Select-Object FullName,Length
 ```
 
+Stale `libinoda_core-*.rlib` files from earlier builds may remain in `deps`; the
+recorded rlib is the one produced by the recorded build of the source state above.
 Do not compare these numbers with debug runs or with a different host without recording a
 new provenance row. Deliberate changes to instrumentation formulas must be recorded as a
 new baseline rather than silently rewriting this one.

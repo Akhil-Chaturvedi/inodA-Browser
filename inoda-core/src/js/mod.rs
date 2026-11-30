@@ -540,10 +540,12 @@ impl JsEngine {
                         if let Some(parent_id) = doc.parent_of(node_id) {
                             if let Some(node) = doc.nodes.get_mut(parent_id) {
                                 match node {
-                                    crate::dom::Node::Element(d) => d.js_handles += 1,
-                                    crate::dom::Node::Text(d) => d.js_handles += 1,
-                                    crate::dom::Node::Root(d) => d.js_handles += 1,
-                                }
+                                        crate::dom::Node::Element(d) => d.js_handles += 1,
+                                        crate::dom::Node::Text(d) => d.js_handles += 1,
+                                        crate::dom::Node::Comment(d) => d.js_handles += 1,
+                                        crate::dom::Node::Doctype(d) => d.js_handles += 1,
+                                        crate::dom::Node::Root(d) => d.js_handles += 1,
+                                    }
                                 return Some(NodeHandle::from_node_id(parent_id));
                             }
                         }
@@ -566,10 +568,12 @@ impl JsEngine {
                         if let Some(child_id) = doc.first_child_of(node_id) {
                             if let Some(node) = doc.nodes.get_mut(child_id) {
                                 match node {
-                                    crate::dom::Node::Element(d) => d.js_handles += 1,
-                                    crate::dom::Node::Text(d) => d.js_handles += 1,
-                                    crate::dom::Node::Root(d) => d.js_handles += 1,
-                                }
+                                        crate::dom::Node::Element(d) => d.js_handles += 1,
+                                        crate::dom::Node::Text(d) => d.js_handles += 1,
+                                        crate::dom::Node::Comment(d) => d.js_handles += 1,
+                                        crate::dom::Node::Doctype(d) => d.js_handles += 1,
+                                        crate::dom::Node::Root(d) => d.js_handles += 1,
+                                    }
                                 return Some(NodeHandle::from_node_id(child_id));
                             }
                         }
@@ -592,10 +596,12 @@ impl JsEngine {
                         if let Some(sibling_id) = doc.next_sibling_of(node_id) {
                             if let Some(node) = doc.nodes.get_mut(sibling_id) {
                                 match node {
-                                    crate::dom::Node::Element(d) => d.js_handles += 1,
-                                    crate::dom::Node::Text(d) => d.js_handles += 1,
-                                    crate::dom::Node::Root(d) => d.js_handles += 1,
-                                }
+                                        crate::dom::Node::Element(d) => d.js_handles += 1,
+                                        crate::dom::Node::Text(d) => d.js_handles += 1,
+                                        crate::dom::Node::Comment(d) => d.js_handles += 1,
+                                        crate::dom::Node::Doctype(d) => d.js_handles += 1,
+                                        crate::dom::Node::Root(d) => d.js_handles += 1,
+                                    }
                                 return Some(NodeHandle::from_node_id(sibling_id));
                             }
                         }
@@ -726,6 +732,8 @@ impl JsEngine {
                                     match node {
                                         crate::dom::Node::Element(d) => d.js_handles += 1,
                                         crate::dom::Node::Text(d) => d.js_handles += 1,
+                                        crate::dom::Node::Comment(d) => d.js_handles += 1,
+                                        crate::dom::Node::Doctype(d) => d.js_handles += 1,
                                         crate::dom::Node::Root(d) => d.js_handles += 1,
                                     }
                                     return Some(NodeHandle::from_node_id(node_id));
@@ -737,10 +745,12 @@ impl JsEngine {
                         if let Some(node_id) = find_iterative(&doc, root_id, &selector) {
                             if let Some(node) = doc.nodes.get_mut(node_id) {
                                 match node {
-                                    crate::dom::Node::Element(d) => d.js_handles += 1,
-                                    crate::dom::Node::Text(d) => d.js_handles += 1,
-                                    crate::dom::Node::Root(d) => d.js_handles += 1,
-                                }
+                                        crate::dom::Node::Element(d) => d.js_handles += 1,
+                                        crate::dom::Node::Text(d) => d.js_handles += 1,
+                                        crate::dom::Node::Comment(d) => d.js_handles += 1,
+                                        crate::dom::Node::Doctype(d) => d.js_handles += 1,
+                                        crate::dom::Node::Root(d) => d.js_handles += 1,
+                                    }
                             }
                             return Some(NodeHandle::from_node_id(node_id));
                         }

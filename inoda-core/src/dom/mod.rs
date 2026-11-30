@@ -95,7 +95,60 @@ pub type NodeId = Index;
 pub enum Node {
     Element(ElementData),
     Text(TextData),
+    Comment(CommentData),
+    Doctype(DoctypeData),
     Root(RootData),
+}
+
+/// A comment node. Comment data is stored verbatim (no escaping); comments
+/// never have children and are skipped by layout and rendering.
+#[derive(Debug, Clone)]
+pub struct CommentData {
+    pub text: String,
+    pub parent: Option<NodeId>,
+    pub prev_sibling: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
+    pub js_handles: usize,
+}
+
+impl Default for CommentData {
+    fn default() -> Self {
+        CommentData {
+            text: String::new(),
+            parent: None,
+            prev_sibling: None,
+            next_sibling: None,
+            js_handles: 0,
+        }
+    }
+}
+
+/// A document-type declaration. `None` fields mean the corresponding id was
+/// absent or empty in the source. Doctypes never have children; the HTML
+/// parser appends them as a child of the arena root.
+#[derive(Debug, Clone)]
+pub struct DoctypeData {
+    pub name: Option<String>,
+    pub public_id: Option<String>,
+    pub system_id: Option<String>,
+    pub parent: Option<NodeId>,
+    pub prev_sibling: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
+    pub js_handles: usize,
+}
+
+impl Default for DoctypeData {
+    fn default() -> Self {
+        DoctypeData {
+            name: None,
+            public_id: None,
+            system_id: None,
+            parent: None,
+            prev_sibling: None,
+            next_sibling: None,
+            js_handles: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -674,6 +727,17 @@ impl Document {
                 Node::Text(text) => {
                     bytes += text.text.capacity();
                 }
+                Node::Comment(comment) => {
+                    bytes += comment.text.capacity();
+                }
+                Node::Doctype(doctype) => {
+                    for id in [&doctype.name, &doctype.public_id, &doctype.system_id]
+                        .into_iter()
+                        .flatten()
+                    {
+                        bytes += id.capacity();
+                    }
+                }
                 Node::Root(_) => {}
             }
         }
@@ -726,6 +790,7 @@ impl Document {
                 let taffy_id = match &node {
                     Node::Element(d) => d.taffy_node,
                     Node::Text(d) => d.taffy_node,
+                    Node::Comment(_) | Node::Doctype(_) => None,
                     Node::Root(d) => d.taffy_node,
                 };
                 if let Some(tid) = taffy_id {
@@ -756,6 +821,8 @@ impl Document {
             let handles = match node {
                 Node::Element(d) => d.js_handles,
                 Node::Text(d) => d.js_handles,
+                Node::Comment(d) => d.js_handles,
+                Node::Doctype(d) => d.js_handles,
                 Node::Root(d) => d.js_handles,
             };
 
@@ -778,6 +845,8 @@ impl Document {
             let handles = match node {
                 Node::Element(d) => &mut d.js_handles,
                 Node::Text(d) => &mut d.js_handles,
+                Node::Comment(d) => &mut d.js_handles,
+                Node::Doctype(d) => &mut d.js_handles,
                 Node::Root(d) => &mut d.js_handles,
             };
             if *handles > 0 {
@@ -870,7 +939,7 @@ impl Document {
                             stack.push(c);
                         }
                     }
-                    Node::Text(_) => {}
+                    Node::Text(_) | Node::Comment(_) | Node::Doctype(_) => {}
                 }
             }
         }
@@ -982,7 +1051,7 @@ impl Document {
                         root.last_child = prev;
                     }
                 }
-                Node::Text(_) => {}
+                Node::Text(_) | Node::Comment(_) | Node::Doctype(_) => {}
             }
         }
 
@@ -996,6 +1065,63 @@ impl Document {
         self.set_parent(child_id, None);
         self.set_prev_sibling(child_id, None);
         self.set_next_sibling(child_id, None);
+    }
+
+    /// Detaches a node from its parent without wiping it from the arena.
+    ///
+    /// The HTML tree builder (adoption agency, foster parenting) detaches and
+    /// later re-attaches nodes during parsing; `remove_child` would destroy
+    /// such subtrees, so the parser path uses this pointer-only unlink.
+    pub fn unlink_from_parent(&mut self, id: NodeId) {
+        self.dirty = true;
+        if let Some(parent_id) = self.parent_of(id) {
+            self.unlink_child(parent_id, id);
+        }
+    }
+
+    /// Inserts `child_id` as a sibling immediately before `sibling_id` under
+    /// `parent_id`. The child is detached from any previous parent first.
+    /// Used by the HTML tree builder's foster parenting path, which inserts
+    /// content before a table element instead of inside it.
+    pub fn insert_before_child(&mut self, parent_id: NodeId, sibling_id: NodeId, child_id: NodeId) {
+        if self.parent_of(sibling_id) != Some(parent_id) {
+            return;
+        }
+
+        self.dirty = true;
+
+        if let Some(Node::Element(data)) = self.nodes.get(child_id) {
+            if &*data.tag_name == "style" {
+                self.styles_dirty = true;
+            }
+        }
+
+        if let Some(old_parent) = self.parent_of(child_id) {
+            self.unlink_child(old_parent, child_id);
+        }
+
+        let prev = self.prev_sibling_of(sibling_id);
+        match self.nodes.get_mut(parent_id) {
+            Some(Node::Element(data)) => {
+                if data.first_child == Some(sibling_id) {
+                    data.first_child = Some(child_id);
+                }
+            }
+            Some(Node::Root(root)) => {
+                if root.first_child == Some(sibling_id) {
+                    root.first_child = Some(child_id);
+                }
+            }
+            _ => return,
+        }
+
+        if let Some(prev) = prev {
+            self.set_next_sibling(prev, Some(child_id));
+        }
+        self.set_prev_sibling(child_id, prev);
+        self.set_next_sibling(child_id, Some(sibling_id));
+        self.set_prev_sibling(sibling_id, Some(child_id));
+        self.set_parent(child_id, Some(parent_id));
     }
 
     pub fn is_attached_to_root(&self, node_id: NodeId) -> bool {
@@ -1015,6 +1141,8 @@ impl Document {
             match node {
                 Node::Element(data) => data.parent = parent,
                 Node::Text(data) => data.parent = parent,
+                Node::Comment(data) => data.parent = parent,
+                Node::Doctype(data) => data.parent = parent,
                 Node::Root(_) => {}
             }
         }
@@ -1025,6 +1153,8 @@ impl Document {
         match self.nodes.get(node_id)? {
             Node::Element(data) => data.parent,
             Node::Text(data) => data.parent,
+            Node::Comment(data) => data.parent,
+            Node::Doctype(data) => data.parent,
             Node::Root(_) => None,
         }
     }
@@ -1034,7 +1164,7 @@ impl Document {
         match self.nodes.get(node_id)? {
             Node::Element(data) => data.first_child,
             Node::Root(data) => data.first_child,
-            Node::Text(_) => None,
+            Node::Text(_) | Node::Comment(_) | Node::Doctype(_) => None,
         }
     }
 
@@ -1043,7 +1173,7 @@ impl Document {
         match self.nodes.get(node_id)? {
             Node::Element(data) => data.last_child,
             Node::Root(data) => data.last_child,
-            Node::Text(_) => None,
+            Node::Text(_) | Node::Comment(_) | Node::Doctype(_) => None,
         }
     }
 
@@ -1052,6 +1182,8 @@ impl Document {
         match self.nodes.get(node_id)? {
             Node::Element(data) => data.next_sibling,
             Node::Text(data) => data.next_sibling,
+            Node::Comment(data) => data.next_sibling,
+            Node::Doctype(data) => data.next_sibling,
             Node::Root(_) => None,
         }
     }
@@ -1061,6 +1193,8 @@ impl Document {
         match self.nodes.get(node_id)? {
             Node::Element(data) => data.prev_sibling,
             Node::Text(data) => data.prev_sibling,
+            Node::Comment(data) => data.prev_sibling,
+            Node::Doctype(data) => data.prev_sibling,
             Node::Root(_) => None,
         }
     }
@@ -1070,6 +1204,8 @@ impl Document {
             match node {
                 Node::Element(data) => data.next_sibling = next,
                 Node::Text(data) => data.next_sibling = next,
+                Node::Comment(data) => data.next_sibling = next,
+                Node::Doctype(data) => data.next_sibling = next,
                 Node::Root(_) => {}
             }
         }
@@ -1080,6 +1216,8 @@ impl Document {
             match node {
                 Node::Element(data) => data.prev_sibling = prev,
                 Node::Text(data) => data.prev_sibling = prev,
+                Node::Comment(data) => data.prev_sibling = prev,
+                Node::Doctype(data) => data.prev_sibling = prev,
                 Node::Root(_) => {}
             }
         }

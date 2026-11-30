@@ -7,8 +7,9 @@ edition = "2024"
 cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash"] }
 cssparser = "0.36.0"
 generational-arena = "0.2.9"
+html5ever = "0.40.1"
 html5gum = "0.5"
-phf = { version = "0.11", features = ["macros"] }
+phf = { version = "0.14", features = ["macros"] }
 # Git-pinned to DelSkayn/rquickjs@b462d978 (post-0.14.0, no breaking changes):
 # its vendored quickjs is exactly quickjs-ng v0.17.0 (6d46d07), which contains the fix
 # for CVE-2026-88378 (heap OOB write in JS_ReadFunctionTag). The latest crates.io
@@ -17,7 +18,7 @@ rquickjs = { git = "https://github.com/DelSkayn/rquickjs", rev = "b462d97807903c
     "macro",
     "classes",
 ] }
-string_cache = "0.9.0"
+string_cache = "0.11"
 taffy = "0.15.1"
 smallvec = "1.15.1"
 

@@ -1026,6 +1026,7 @@ pub fn compute_styles(document: &mut crate::dom::Document, base_stylesheet: &Sty
                     }
                     data.styles_dirty = false;
                 }
+                crate::dom::Node::Comment(_) | crate::dom::Node::Doctype(_) => {}
                 crate::dom::Node::Root(_) => {}
             }
         }

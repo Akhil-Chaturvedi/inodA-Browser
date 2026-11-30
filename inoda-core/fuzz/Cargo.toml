@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-inoda-core = { path = "../inoda-core" }
+inoda-core = { path = ".." }
 
 [[bin]]
 name = "fuzz_parse_html"

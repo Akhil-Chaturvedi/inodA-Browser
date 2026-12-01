@@ -8,11 +8,16 @@ or memory use.
 
 - **Source state:** task-1.1 follow-up inertness fix (parent commit `958bc2f`):
   html5ever 0.40.1 parser swap, the html5gum builder removed, and the
-  script/style/noscript presentation inertness guard applied. The binary-size,
-  performance, and memory tables are all measured at this state. They supersede
+  script/style/noscript presentation inertness guard applied. The performance
+  and memory tables are measured at this state. They supersede
   the task-1.1 tables (measured before the inertness guard, when raw
   script/style/noscript text still shaped, laid out, and drew as page text);
-  those rows remain in Git history.
+  those rows remain in Git history. The binary-size table was re-measured at
+  the task-1.26 ResourceLoader v2 commit (async loader, discovery, stored
+  resources): the executable and rlib rows below are from that build. The
+  loader also adds an additive `resources_ms` stage to `--perf` and a
+  `stored_resource_bytes` line to `--mem`; those columns join the
+  performance/memory tables at their next refresh, not in this one.
 - **Measurement date:** 2026-11-30, local time.
 - **Host:** Microsoft Windows 10 Pro.
 - **Toolchain:** `rustc 1.93.1 (01f6ddf75 2026-02-11)`.
@@ -53,14 +58,17 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,215,680 | 5.928 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,023,870 | 3.838 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,240,256 | 5.951 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,097,930 | 3.908 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
 html5gum, and `string_cache` 0.11 / `phf` 0.14 replaced 0.9/0.11. Removing the retired
 html5gum builder in task 1.2 trimmed the rlib, and the inertness guard added back
-512 exe / 7,742 rlib bytes. The `.rlib` and `.exe`
+512 exe / 7,742 rlib bytes. The task-1.26 ResourceLoader v2 (async trait,
+discovery/scheduler state, stored-resource storage, and the shell's file loader)
+added 24,576 exe (0.40%) and 74,060 rlib (1.84%) bytes over the inertness-fix rows.
+The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in
 the executable; see `inoda-desktop/fonts/provenance.json`. These Windows release sizes

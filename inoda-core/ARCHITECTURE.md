@@ -9,8 +9,15 @@ HTML string
   |
   v
 html::parse_html()          -- html5ever 0.40 WHATWG tree construction, streamed
-                               into the arena through a TreeSink
+   |                            into the arena through a TreeSink
   |                            <style> tag mutations set document.styles_dirty = true
+  |
+  v
+Document::discover_resources() -- one arena walk hands link[rel=stylesheet] href,
+   |                            script[src], and img[src] to the host's
+  |                            ResourceLoader with engine-issued ResourceIds; the
+  |                            host completes each through resource_ready after
+  |                            discovery returns and the stylesheet set settles
   v
 css::compute_styles()       -- iterative stack-based traversal (no recursion),
   |                            resolves specificity against StyleSheet hash-map buckets,
@@ -43,6 +50,16 @@ After `layout::compute_layout()`, `layout::dump_layout()` emits the same node id
 
 `Document::estimate_memory_bytes()` counts arena capacity, owned strings, attribute/declaration vectors, the ID map, and deletion queue. `layout::estimate_taffy_bytes()` approximates the tree plus per-node style/two-layout/public-cache-record/link estimates, text contexts, and known edges. These are portable budget estimates, not allocator-exact totals: selector/atom internals, SlotMap spare capacity, grid/detail allocations, and allocator overhead are excluded. The desktop shell combines them with its glyph-cache estimate and optional Windows working-set sample.
 
+## Resource loading (host-owned, asynchronous)
+
+`ResourceLoader` (implementation-plan task 1.26) is the engine's only resource contract, and the engine sees no transport: HTTP/TLS, file access, caching, and URL resolution belong to the host. After parsing, the host calls `Document::discover_resources(&mut doc, loader)`; the engine walks the arena once in document order and calls `loader.request(url, kind, id)` per discovered subresource — `link[rel~=stylesheet]` href (`ResourceKind::Stylesheet`), `script[src]` (Script), and `img[src]` (Image) — with engine-issued `ResourceId`s (a u64 counter starting at 1; 0 is never issued). Skipped silently: `<template>` subtrees (inert per task 1.1), `data:` URLs (4.10), empty or missing attributes, `srcset`-only images (4.9), and non-stylesheet `rel` tokens; link `media`/`disabled` are ignored until `@media` (2.9). There is no deduplication: one request per element.
+
+The host completes each request through `Document::resource_ready(id, Result<Vec<u8>, ResourceError>)` **after discovery returns** — re-entrant completions inside `request()` would double-borrow the document's `RefCell` and panic. The contract is exactly one completion per request; unknown or already-completed ids are ignored. Results are stored per element in `ElementData::resource` (no kind is stored; the tag provides context), and `Document::stored_resource_bytes()` reports the stored byte capacity (success byte capacity, failure message length) as a separate portable estimate.
+
+**Rendering gate:** `Document` tracks the outstanding-stylesheet count; `stylesheets_settled()` is true once every discovered stylesheet has completed, success or failure (fail-open: a failed stylesheet settles as rendered-unstyled). Because of the one-completion contract, no stylesheet completion can arrive after settle, so there is no re-style-on-late-completion path; late image/script completions store silently. A completion whose element was freed mid-flight drops its bytes but still settles the counter (the arena's generational check rejects the stale index). No byte caps exist at this level (stylesheet caps are 2.26, script caps 1.16, image working-set 4.4) and there are no timeouts: settle is guaranteed by the contract, which the host honors for every discovered URL.
+
+Scope boundary: fetching and storing only. Applying fetched CSS is 2.11, executing scripts is 1.9, decoding images is 4.x, URL resolution (`url` crate, `<base href>`) is 1.13. The desktop shell consumes this contract immediately over local fixture paths, so the path is exercised end-to-end (`--mem`'s `stored_resource_bytes` shows A-1's fetched bytes).
+
 ## Host HAL and viewport contract
 
 `hal::HostHal` is the versioned host-facing engine contract (`HOST_HAL_API_VERSION = 1`), deliberately minimal until the later callback-consolidation task. Its only current transition is `set_viewport(width, height)`, implemented by `Document`. `Viewport` defaults to 240x320 and rejects zero dimensions. A changed viewport updates private document state and marks the render dirty; an identical viewport is a no-op.
@@ -72,6 +89,9 @@ Document {
     styles_dirty: bool,              // set true when <style> tags change, triggers rebuild
     taffy_tree: TaffyTree<TextMeasureContext>, // parallel layout tree, synced from arena DOM
     root_font_size: f32,             // configurable rem baseline, defaults to 16.0
+    next_resource_id: u64,           // private; next ResourceId to issue (starts at 1, 0 never issued)
+    resources: HashMap<ResourceId, ResourceRequest>, // private; in-flight id -> element and kind
+    pending_stylesheets: usize,      // private; outstanding stylesheets; render gates on zero
 }
 
 Node = Element(ElementData) | Text(TextData) | Root(RootData)
@@ -92,6 +112,7 @@ ElementData {
     js_handles: usize,                // reference count for JS engine
     layout_dirty: bool,               // triggers text buffer re-shaping
     styles_dirty: bool,               // triggers subtree style invalidation in the cascade
+    resource: Option<Result<Vec<u8>, ResourceError>>, // completed fetch (task 1.26); tag gives context
 }
 
 TextData {

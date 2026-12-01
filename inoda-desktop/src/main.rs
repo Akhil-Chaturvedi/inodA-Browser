@@ -6,12 +6,16 @@
 //! so chrome renders with no page, no provisioned fonts, and nothing laid out.
 //!
 //! Task 0.6 wires the end-to-end pipeline: `inoda-desktop <file>` runs
-//! file -> parse -> style -> layout -> draw -> present through the engine and
-//! the tiny-skia backend. Load failure falls back to the offline chrome.
-//! Known Phase-0 limitations: external `<link rel=stylesheet>` CSS is not
-//! fetched (resource loading is plan 5.x — only inline `<style>` applies, and
-//! the A-1 fixture has none, so pages render as unstyled flow on white),
-//! scripts do not execute (1.9), and there is no scrolling (1.7) or input.
+//! file -> parse -> discover -> deliver (settle) -> style -> layout -> draw ->
+//! present through the engine and the tiny-skia backend. Load failure falls
+//! back to the offline chrome. Since task 1.26 the shell fetches external
+//! `<link rel=stylesheet>` CSS, `<script src>`, and `<img src>` through the
+//! engine's asynchronous ResourceLoader over local fixture paths (relative
+//! URLs only; anything it cannot resolve completes as a failure), and
+//! rendering waits for the stylesheet set to settle. Stylesheets are fetched
+//! but not yet applied (2.11 — only inline `<style>` applies, so pages still
+//! render as unstyled flow on white), scripts are fetched but not executed
+//! (1.9), and there is no scrolling (1.7) or input.
 //!
 //! `--render-test <png>` (task 0.5) renders a fixed rect+glyph sample to PNG.
 //! `--dump-dom <file.html>` (task 0.7) serializes the parsed arena as indented,
@@ -27,8 +31,10 @@
 //! `--golden <expected.png> <actual.png>` (task 0.13) compares decoded pixels
 //! exactly and exits non-zero on dimension or pixel drift.
 //! `--perf <file.html>` (task 0.16) reports warm-run stage timings/counters and
-//! a two-second warm-font full-pipeline execution rate as JSON.
-//! `--mem <file.html>` (task 0.17) reports portable subsystem estimates and
+//! a two-second warm-font full-pipeline execution rate as JSON; since task
+//! 1.26 it includes an additive `resources_ms` stage (discovery plus
+//! completion delivery). `--mem <file.html>` (task 0.17) reports portable
+//! subsystem estimates plus the stored-resource byte counter (task 1.26) and
 //! optional host current/peak working-set sizes as JSON.
 //! `--viewport WxH --screenshot <file.html> <out.png>` and `--viewport WxH
 //! <file.html>` (task 0.19) exercise the versioned HostHal viewport contract.
@@ -38,11 +44,13 @@
 
 mod backend;
 mod fonts;
+mod loader;
 mod memory;
 
 use cosmic_text::{Buffer, FontSystem};
 use inoda_core::hal::Viewport;
 use inoda_core::render::RendererBackend;
+use loader::FileResourceLoader;
 use minifb::{Key, Window, WindowOptions};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -221,12 +229,21 @@ struct ParseStats {
     source_bytes: usize,
     read_ms: f64,
     parse_ms: f64,
+}
+
+/// Per-stage stats for the settle-boundary document load:
+/// read -> parse -> discover -> deliver (settle) -> style.
+#[derive(Debug, Default, Clone, Copy)]
+struct LoadStats {
+    parse: ParseStats,
+    /// Discovery plus completion delivery (task 1.26's `resources` stage).
+    resources_ms: f64,
     style_ms: f64,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 struct PageRenderStats {
-    parse: ParseStats,
+    load: LoadStats,
     dom_nodes: usize,
     font_init_ms: f64,
     layout_build_ms: f64,
@@ -238,6 +255,7 @@ struct PageRenderStats {
     glyph_cache_entries: u64,
     glyph_cache_estimate_bytes: usize,
     dom_est_bytes: usize,
+    stored_resource_bytes: usize,
     taffy_est_bytes: usize,
     rss_bytes: Option<u64>,
     peak_rss_bytes: Option<u64>,
@@ -249,48 +267,79 @@ impl PageRenderStats {
     }
 }
 
-fn parse_styled_document_with_stats(
-    path: &str,
-) -> Result<(inoda_core::dom::Document, ParseStats), String> {
+/// Load a document through the task-1.26 settle boundary:
+/// read file -> parse -> `discover_resources(&loader)` -> deliver queued
+/// completions -> (stylesheet set settled) -> style.
+///
+/// The `Document` lives in an `Rc<RefCell<Document>>` (headless commands use
+/// a local one and settle before rendering; the interactive loop keeps it
+/// across frames for later tasks). The file loader completes every discovered
+/// request before this returns, so the stylesheet set is settled — a failure
+/// settles too (fail-open, rendered unstyled). The fetched CSS is stored but
+/// not applied until task 2.11; scripts (1.9) and images (4.x) only store.
+fn load_settled_document(path: &str) -> Result<(Rc<RefCell<inoda_core::dom::Document>>, LoadStats), String>
+{
     let read_started = Instant::now();
     let html_text = std::fs::read_to_string(path)
         .map_err(|error| format!("could not read {path}: {error}"))?;
     let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
 
     let parse_started = Instant::now();
-    let mut document = inoda_core::html::parse_html(&html_text);
+    let document = inoda_core::html::parse_html(&html_text);
     let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
+    let source_bytes = html_text.len();
+    let document = Rc::new(RefCell::new(document));
+
+    // Discovery borrows the document mutably; the loader queues during
+    // request() and every completion lands after discovery returns.
+    let resources_started = Instant::now();
+    let loader = FileResourceLoader::for_document(path);
+    {
+        let mut doc = document.borrow_mut();
+        doc.discover_resources(&loader);
+        loader.deliver_all(&mut doc);
+        debug_assert!(
+            doc.stylesheets_settled(),
+            "the file loader must complete every discovered stylesheet"
+        );
+    }
+    let resources_ms = resources_started.elapsed().as_secs_f64() * 1000.0;
 
     // Clone the document's inline stylesheet so the mutable document borrow
     // and the stylesheet borrow do not conflict during the cascade.
     let style_started = Instant::now();
-    let stylesheet = document.stylesheet.clone();
-    inoda_core::css::compute_styles(&mut document, &stylesheet);
+    {
+        let mut doc = document.borrow_mut();
+        let stylesheet = doc.stylesheet.clone();
+        inoda_core::css::compute_styles(&mut doc, &stylesheet);
+    }
     let style_ms = style_started.elapsed().as_secs_f64() * 1000.0;
 
     Ok((
         document,
-        ParseStats {
-            source_bytes: html_text.len(),
-            read_ms,
-            parse_ms,
+        LoadStats {
+            parse: ParseStats {
+                source_bytes,
+                read_ms,
+                parse_ms,
+            },
+            resources_ms,
             style_ms,
         },
     ))
 }
 
-fn parse_styled_document(path: &str) -> Result<inoda_core::dom::Document, String> {
-    parse_styled_document_with_stats(path).map(|(document, _)| document)
-}
-
-/// Task 0.6 end-to-end wiring: file -> parse -> style -> layout -> draw.
+/// Task 0.6 end-to-end wiring: file -> parse -> discover -> settle -> style ->
+/// layout -> draw.
 ///
-/// External `<link rel=stylesheet>` CSS and scripts are not fetched or
-/// executed yet (resource loading is plan 5.x, script execution 1.9); only
-/// inline `<style>` rules apply via the document's own stylesheet. The shell
-/// paints the white canvas base because the engine draws only explicit
-/// backgrounds — the browser-default page background is host-side, like the
-/// window and event loop themselves.
+/// Since task 1.26 external stylesheet/script/image URLs are fetched through
+/// the engine's asynchronous ResourceLoader and rendering waits for the
+/// stylesheet set to settle; the fetched CSS is stored but not applied until
+/// task 2.11 and scripts stay unexecuted (1.9), so only inline `<style>`
+/// rules apply via the document's own stylesheet. The shell paints the white
+/// canvas base because the engine draws only explicit backgrounds — the
+/// browser-default page background is host-side, like the window and event
+/// loop themselves.
 fn render_page(path: &str) -> Result<Pixmap, String> {
     render_page_detailed(path, None, false).map(|(pixmap, _)| pixmap)
 }
@@ -314,8 +363,9 @@ fn render_page_detailed_with_viewport(
     collect_memory: bool,
 ) -> Result<(Pixmap, PageRenderStats), String> {
     let pipeline_started = Instant::now();
-    let (mut doc, parse) = parse_styled_document_with_stats(path)?;
-    inoda_core::hal::HostHal::set_viewport(&mut doc, viewport.width, viewport.height)
+    let (document, load) = load_settled_document(path)?;
+    let mut doc = document.borrow_mut();
+    inoda_core::hal::HostHal::set_viewport(&mut *doc, viewport.width, viewport.height)
         .map_err(|error| format!("could not set viewport: {error}"))?;
 
     let font_init_started = Instant::now();
@@ -371,7 +421,7 @@ fn render_page_detailed_with_viewport(
         Default::default()
     };
     let stats = PageRenderStats {
-        parse,
+        load,
         dom_nodes: doc.nodes.len(),
         font_init_ms,
         layout_build_ms: layout_timings.build_ms,
@@ -387,6 +437,11 @@ fn render_page_detailed_with_viewport(
         } else {
             0
         },
+        stored_resource_bytes: if collect_memory {
+            doc.stored_resource_bytes()
+        } else {
+            0
+        },
         taffy_est_bytes: if collect_memory {
             inoda_core::layout::estimate_taffy_bytes(&doc)
         } else {
@@ -399,14 +454,17 @@ fn render_page_detailed_with_viewport(
 }
 
 struct PageRenderState {
-    document: inoda_core::dom::Document,
+    document: Rc<RefCell<inoda_core::dom::Document>>,
     fonts: Rc<RefCell<FontSystem>>,
     buffers: HashMap<inoda_core::dom::NodeId, Buffer>,
 }
 
 impl PageRenderState {
+    /// Stages up to the settle boundary: read -> parse -> discover -> deliver
+    /// (settle) -> style. Layout and drawing happen in `render`, after the
+    /// stylesheet set has settled.
     fn load(path: &str) -> Result<Self, String> {
-        let (document, _) = parse_styled_document_with_stats(path)?;
+        let (document, _) = load_settled_document(path)?;
         Ok(Self {
             document,
             fonts: Rc::new(RefCell::new(fonts::bundled_font_system())),
@@ -415,10 +473,11 @@ impl PageRenderState {
     }
 
     fn render(&mut self, viewport: Viewport) -> Result<Pixmap, String> {
-        inoda_core::hal::HostHal::set_viewport(&mut self.document, viewport.width, viewport.height)
+        let mut doc = self.document.borrow_mut();
+        inoda_core::hal::HostHal::set_viewport(&mut *doc, viewport.width, viewport.height)
             .map_err(|error| format!("could not set viewport: {error}"))?;
         let (root_taffy, _) = inoda_core::layout::compute_layout_with_timings(
-            &mut self.document,
+            &mut doc,
             viewport.width as f32,
             viewport.height as f32,
             &mut self.fonts.borrow_mut(),
@@ -443,9 +502,9 @@ impl PageRenderState {
         );
         inoda_core::render::draw_layout_tree(
             &mut backend,
-            &self.document,
-            &self.document.taffy_tree,
-            self.document.root_id,
+            &doc,
+            &doc.taffy_tree,
+            doc.root_id,
             root_taffy,
             0.0,
             0.0,
@@ -508,23 +567,25 @@ fn run_perf(path: &str) -> Result<String, String> {
 
     Ok(format!(
         concat!(
-            "{{\"bytes\":{},\"dom_nodes\":{},\"parse_ms\":{},\"style_ms\":{},",
+            "{{\"bytes\":{},\"dom_nodes\":{},\"parse_ms\":{},\"resources_ms\":{},",
+            "\"style_ms\":{},",
             "\"layout_ms\":{},\"layout_build_ms\":{},\"layout_solver_ms\":{},",
             "\"shaping_ms\":{},\"render_ms\":{},\"read_ms\":{},\"font_init_ms\":{},",
             "\"total_ms\":{},\"glyph_cache_estimate\":{},\"glyph_cache_entries\":{},",
             "\"glyph_requests\":{},\"execs_per_sec\":{},\"steady_state_runs\":{},",
             "\"steady_state_ms\":{},\"time_budget_ms\":{}}}\n"
         ),
-        warm_stats.parse.source_bytes,
+        warm_stats.load.parse.source_bytes,
         warm_stats.dom_nodes,
-        warm_stats.parse.parse_ms,
-        warm_stats.parse.style_ms,
+        warm_stats.load.parse.parse_ms,
+        warm_stats.load.resources_ms,
+        warm_stats.load.style_ms,
         warm_stats.layout_ms(),
         warm_stats.layout_build_ms,
         warm_stats.layout_solver_ms,
         warm_stats.shaping_ms,
         warm_stats.render_ms,
-        warm_stats.parse.read_ms,
+        warm_stats.load.parse.read_ms,
         warm_stats.font_init_ms,
         warm_stats.total_ms,
         warm_stats.glyph_cache_estimate_bytes,
@@ -551,11 +612,13 @@ fn run_mem(path: &str) -> Result<String, String> {
         .unwrap_or_else(|| "null".to_string());
     Ok(format!(
         concat!(
-            "{{\"dom_est_bytes\":{},\"taffy_est_bytes\":{},\"glyph_cache_bytes\":{},",
+            "{{\"dom_est_bytes\":{},\"stored_resource_bytes\":{},\"taffy_est_bytes\":{},",
+            "\"glyph_cache_bytes\":{},",
             "\"js_heap_bytes\":0,\"js_runtime_present\":false,\"rss_bytes\":{},",
             "\"peak_rss_bytes\":{}}}\n"
         ),
         stats.dom_est_bytes,
+        stats.stored_resource_bytes,
         stats.taffy_est_bytes,
         stats.glyph_cache_estimate_bytes,
         rss,
@@ -693,6 +756,7 @@ fn run_window(mut screen: Screen) {
         Screen::LoadError => Some(ShellState::Offline),
     };
     let mut page_dirty = matches!(&screen, Screen::Page { .. });
+    let mut unsettled_frames = 0usize;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         let current_size = window.get_size();
@@ -743,11 +807,30 @@ fn run_window(mut screen: Screen) {
                 &mut buf,
                 window_size.0,
             );
-        } else if page_dirty {
-            if let Screen::Page { pixmap, .. } = &screen {
-                blit_page_2x(pixmap, &mut buf, window_size.0);
+        } else if let Screen::Page { state, pixmap, .. } = &screen {
+            if state.document.borrow().stylesheets_settled() {
+                if page_dirty {
+                    blit_page_2x(pixmap, &mut buf, window_size.0);
+                    page_dirty = false;
+                }
+            } else {
+                // Settle gate (task 1.26): draw the 0.4 loading chrome until
+                // the stylesheet set settles, then present the page. The
+                // file loader completes every request before the window
+                // opens, so interactive runs take the page branch
+                // immediately; an asynchronous host loader would hold this
+                // chrome while its requests are in flight.
+                logical.fill(COL_BG);
+                draw_loading(&mut logical, unsettled_frames);
+                unsettled_frames += 1;
+                blit_pixels_2x(
+                    &logical,
+                    LOGICAL_W,
+                    LOGICAL_H,
+                    &mut buf,
+                    window_size.0,
+                );
             }
-            page_dirty = false;
         }
 
         if window_size.0 != 0 && window_size.1 != 0 {
@@ -783,8 +866,8 @@ fn main() {
         };
     }
     if args.len() == 2 && args[0] == "--dump-styles" {
-        return match parse_styled_document(&args[1]) {
-            Ok(document) => print!("{}", inoda_core::dom::dump_styles(&document)),
+        return match load_settled_document(&args[1]) {
+            Ok((document, _)) => print!("{}", inoda_core::dom::dump_styles(&document.borrow())),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
@@ -792,8 +875,9 @@ fn main() {
         };
     }
     if args.len() == 2 && args[0] == "--dump-layout" {
-        return match parse_styled_document(&args[1]) {
-            Ok(mut document) => {
+        return match load_settled_document(&args[1]) {
+            Ok((document, _)) => {
+                let mut document = document.borrow_mut();
                 let mut font_system = fonts::bundled_font_system();
                 let mut buffers = HashMap::new();
                 let viewport = document.viewport();

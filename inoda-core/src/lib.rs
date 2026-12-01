@@ -6,6 +6,12 @@
 //! through an abstract backend trait, and exposes a DOM API through an
 //! embedded QuickJS runtime.
 //!
+//! Subresource loading is asynchronous and host-owned (implementation-plan
+//! task 1.26): after parsing, the host calls [`dom::Document::discover_resources`]
+//! with a [`ResourceLoader`]; the engine issues [`ResourceId`]s per discovered
+//! element and the host completes each request through
+//! [`dom::Document::resource_ready`] after discovery returns.
+//!
 //! Attribute keys and values are stored as `String` to ensure OOM safety and
 //! deterministic memory reclamation. For security, a limit of 32 attributes
 //! per element and 16 KB per attribute value is enforced. CSS property
@@ -30,9 +36,92 @@ pub mod session;
 
 pub use js::JsEngineError;
 
+/// Engine-issued identifier for one discovered subresource request.
+///
+/// The counter lives on `Document` and starts at 1; 0 is never issued.
+/// The host echoes the id back through `Document::resource_ready`; ids the
+/// engine never issued (or already completed) are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResourceId(u64);
+
+impl ResourceId {
+    pub(crate) fn new(raw: u64) -> Self {
+        ResourceId(raw)
+    }
+
+    /// Raw counter value, mainly for diagnostics and test assertions.
+    pub fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// What the engine intends to do with a discovered subresource.
+///
+/// Exactly these three kinds exist; there is deliberately no catch-all
+/// variant. New kinds require a plan task that consumes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceKind {
+    /// `<link rel=stylesheet href>` — gates rendering until the set settles.
+    Stylesheet,
+    /// `<script src>` — fetched here; execution is plan task 1.9.
+    Script,
+    /// `<img src>` — fetched here; decoding is plan task 4.x.
+    Image,
+}
+
+/// Why a host could not complete a resource request.
+///
+/// Minimal and message-carrying so hosts can surface a reason without the
+/// engine parsing transport-specific errors. Extensible; new variants
+/// require a plan task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceError {
+    /// The host could not resolve or fetch the URL; carries a short reason.
+    Failed(String),
+}
+
+impl ResourceError {
+    /// The human-readable reason carried by any variant.
+    pub fn message(&self) -> &str {
+        match self {
+            ResourceError::Failed(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for ResourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResourceError::Failed(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// Host-owned, non-blocking resource transport (implementation-plan task 1.26).
+///
+/// The engine never performs I/O and knows nothing about any transport:
+/// HTTP/TLS, file access, and caching belong to the host shell. The engine
+/// drives this trait during a single discovery call
+/// (`Document::discover_resources(&mut doc, loader)`), passing each
+/// discovered subresource's URL, kind, and engine-issued [`ResourceId`].
+///
+/// **Contract:**
+///
+/// - `request` must not block and must not touch the `Document` it was
+///   discovered from. In particular, completing a request re-entrantly from
+///   inside `request` (e.g. `document.borrow_mut()` through the shell's
+///   `Rc<RefCell<Document>>`) would double-borrow the document and panic;
+///   hosts must queue the (id, url) pairs and deliver completions through
+///   `Document::resource_ready` only after discovery has returned.
+/// - Exactly one completion per request, success or failure, delivered
+///   through `Document::resource_ready`. The engine guarantees that once the
+///   stylesheet set has settled (all discovered stylesheets completed), no
+///   further stylesheet completion can arrive.
+/// - One request per discovered element; there is no URL deduplication or
+///   client cache at the engine level (the OS shell cache is plan task 6.3).
 pub trait ResourceLoader {
-    fn fetch(&self, url: &str) -> Vec<u8>;
-    fn fetch_image(&self, _url: &str) -> Option<(u32, u32, Vec<u8>)> { None }
+    /// Queue one discovered subresource. See the trait-level contract.
+    fn request(&self, url: &str, kind: ResourceKind, id: ResourceId);
 }
 
 #[cfg(test)]
@@ -865,6 +954,376 @@ mod tests {
             .find(|(_, _, w, h)| *w == 10.0 && *h == 10.0)
             .expect("absolute box fill");
         assert_eq!((absolute_fill.0, absolute_fill.1), (30.0, 40.0));
+    }
+
+    // ---- ResourceLoader v2 scheduler tests (implementation-plan task 1.26) ----
+
+    use crate::dom::Document;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// Fake loader following the shell's queue-then-deliver shape: `request`
+    /// only queues (id, url, kind); `deliver_all` completes every queued
+    /// request through `Document::resource_ready` after discovery returns.
+    struct QueueLoader {
+        requests: RefCell<Vec<(String, ResourceKind, ResourceId)>>,
+        outcomes: HashMap<String, Result<Vec<u8>, ResourceError>>,
+    }
+
+    impl QueueLoader {
+        fn new() -> Self {
+            QueueLoader {
+                requests: RefCell::new(Vec::new()),
+                outcomes: HashMap::new(),
+            }
+        }
+
+        fn failing(url: &str, message: &str) -> Self {
+            let mut loader = Self::new();
+            loader
+                .outcomes
+                .insert(url.to_string(), Err(ResourceError::Failed(message.to_string())));
+            loader
+        }
+
+        /// Complete every queued request, honoring per-URL outcomes.
+        fn deliver_all(&self, document: &mut Document) {
+            let queued = std::mem::take(&mut *self.requests.borrow_mut());
+            for (url, _kind, id) in queued {
+                let result = self
+                    .outcomes
+                    .get(&url)
+                    .cloned()
+                    .unwrap_or_else(|| Ok(b"payload".to_vec()));
+                document.resource_ready(id, result);
+            }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.requests
+                .borrow()
+                .iter()
+                .map(|(url, _, _)| url.clone())
+                .collect()
+        }
+    }
+
+    impl ResourceLoader for QueueLoader {
+        fn request(&self, url: &str, kind: ResourceKind, id: ResourceId) {
+            self.requests.borrow_mut().push((url.to_string(), kind, id));
+        }
+    }
+
+    fn stored_resource<'a>(
+        document: &'a Document,
+        tag: &str,
+    ) -> Option<&'a Result<Vec<u8>, ResourceError>> {
+        document.nodes.iter().find_map(|(_, node)| match node {
+            dom::Node::Element(data) if &*data.tag_name == tag => data.resource.as_ref(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn test_discovery_requests_stylesheet_script_and_image_per_element() {
+        let mut doc = html::parse_html(
+            "<html><head><link rel=\"stylesheet\" href=\"a.css\">\
+             <link rel=\"icon\" href=\"f.ico\"></head>\
+             <body><script src=\"app.js\"></script>\
+             <img src=\"p.png\" srcset=\"p2.png 2x\">\
+             <img srcset=\"only2x.png 2x\">\
+             <img src=\"data:image/png;base64,AAAA\">\
+             <img src=\"\"></body></html>",
+        );
+        let loader = QueueLoader::new();
+        let issued = doc.discover_resources(&loader);
+        // Exactly: a.css (stylesheet), app.js (script), p.png (image).
+        // Skipped: icon rel, srcset-only image, data: URL, empty src.
+        assert_eq!(issued, 3);
+        assert_eq!(loader.urls(), vec!["a.css", "app.js", "p.png"]);
+        let requests = loader.requests.borrow();
+        assert_eq!(requests[0].1, ResourceKind::Stylesheet);
+        assert_eq!(requests[1].1, ResourceKind::Script);
+        assert_eq!(requests[2].1, ResourceKind::Image);
+        // Ids are engine-issued, start at 1, and are unique.
+        let ids: Vec<u64> = requests.iter().map(|(_, _, id)| id.value()).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_discovery_rel_token_matching_is_case_insensitive() {
+        let mut doc = html::parse_html(
+            "<html><head>\
+             <link rel=\"STYLESHEET print\" href=\"multi.css\">\
+             <link rel=\"stylesheetx\" href=\"no.css\">\
+             </head><body></body></html>",
+        );
+        let loader = QueueLoader::new();
+        assert_eq!(doc.discover_resources(&loader), 1);
+        assert_eq!(loader.urls(), vec!["multi.css"]);
+    }
+
+    #[test]
+    fn test_discovery_skips_template_subtrees_and_empty_attributes() {
+        let mut doc = html::parse_html(
+            "<html><head>\
+             <template><link rel=\"stylesheet\" href=\"t.css\"><script src=\"t.js\"></script>\
+             <img src=\"t.png\"></template>\
+             <link rel=\"stylesheet\">\
+             <link rel=\"stylesheet\" href=\"\">\
+             <script></script>\
+             </head><body></body></html>",
+        );
+        let loader = QueueLoader::new();
+        assert_eq!(doc.discover_resources(&loader), 0);
+    }
+
+    #[test]
+    fn test_duplicate_urls_issue_independent_requests() {
+        let mut doc = html::parse_html(
+            "<html><body><img src=\"same.png\"><img src=\"same.png\"></body></html>",
+        );
+        let loader = QueueLoader::new();
+        assert_eq!(doc.discover_resources(&loader), 2);
+        let (first, second) = {
+            let requests = loader.requests.borrow();
+            (requests[0].2, requests[1].2)
+        };
+        assert_ne!(first, second, "no deduplication: one request per element");
+
+        loader.deliver_all(&mut doc);
+        let mut stored = 0;
+        for (_, node) in doc.nodes.iter() {
+            if let dom::Node::Element(data) = node {
+                if let Some(Ok(bytes)) = &data.resource {
+                    assert_eq!(bytes, b"payload");
+                    stored += 1;
+                }
+            }
+        }
+        assert_eq!(stored, 2, "each element stores its own completion");
+    }
+
+    #[test]
+    fn test_stylesheets_gate_settlement_and_fail_open() {
+        // CSS gates render: settle waits for the stylesheet; images and
+        // scripts in flight do not block it. A failed stylesheet settles
+        // fail-open (rendered unstyled).
+        let mut doc = html::parse_html(
+            "<html><head><link rel=\"stylesheet\" href=\"gate.css\"></head>\
+             <body><img src=\"i.png\"><script src=\"s.js\"></script></body></html>",
+        );
+        let loader = QueueLoader::failing("gate.css", "not found");
+        assert_eq!(doc.discover_resources(&loader), 3);
+        assert_eq!(doc.pending_stylesheets(), 1);
+        assert!(!doc.stylesheets_settled(), "stylesheet still in flight");
+
+        // Complete only the stylesheet, and only with failure.
+        let (css_id, _img_id, _js_id) = {
+            let requests = loader.requests.borrow();
+            (requests[0].2, requests[1].2, requests[2].2)
+        };
+        doc.resource_ready(css_id, Err(ResourceError::Failed("not found".to_string())));
+        assert!(
+            doc.stylesheets_settled(),
+            "a failed stylesheet counts as settled (fail-open)"
+        );
+        assert_eq!(doc.pending_stylesheets(), 0);
+
+        // Late image/script completions store silently and never un-settle.
+        loader.deliver_all(&mut doc);
+        assert!(doc.stylesheets_settled());
+        assert!(matches!(stored_resource(&doc, "img"), Some(Ok(bytes)) if !bytes.is_empty()));
+        assert!(matches!(stored_resource(&doc, "script"), Some(Ok(bytes)) if !bytes.is_empty()));
+        assert!(matches!(
+            stored_resource(&doc, "link"),
+            Some(Err(ResourceError::Failed(message))) if message == "not found"
+        ));
+    }
+
+    #[test]
+    fn test_fail_open_pipeline_renders_unstyled_without_restyle() {
+        // Full parse -> discover -> settle -> style -> layout -> draw pass
+        // with a failed stylesheet: rendering proceeds unstyled, and late
+        // completions after settle do not restyle anything.
+        use render::{Color, RendererBackend};
+
+        struct CountingBackend {
+            glyph_runs: usize,
+        }
+
+        impl RendererBackend for CountingBackend {
+            fn fill_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: Color) {}
+            fn stroke_rect(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _w: f32,
+                _h: f32,
+                _line_width: f32,
+                _color: Color,
+            ) {
+            }
+            fn draw_glyphs(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _glyphs: &[cosmic_text::LayoutGlyph],
+                _size: f32,
+                _color: Color,
+            ) {
+                self.glyph_runs += 1;
+            }
+        }
+
+        let mut doc = html::parse_html(
+            "<html><head><link rel=\"stylesheet\" href=\"missing.css\"></head>\
+             <body><p>hello</p></body></html>",
+        );
+        let loader = QueueLoader::failing("missing.css", "no such file");
+        doc.discover_resources(&loader);
+        let css_id = {
+            let requests = loader.requests.borrow();
+            requests[0].2
+        };
+        assert!(!doc.stylesheets_settled());
+        loader.deliver_all(&mut doc);
+        assert!(doc.stylesheets_settled());
+
+        let stylesheet = doc.stylesheet.clone();
+        css::compute_styles(&mut doc, &stylesheet);
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        let root = layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+        let mut backend = CountingBackend { glyph_runs: 0 };
+        render::draw_layout_tree(
+            &mut backend,
+            &doc,
+            &doc.taffy_tree,
+            doc.root_id,
+            root,
+            0.0,
+            0.0,
+            &buffers,
+        );
+        assert!(backend.glyph_runs >= 1, "failed stylesheet must not block render");
+
+        // After settle, a re-completion of an already-completed id is ignored
+        // (no second stylesheet completion can arrive per the contract, and
+        // the in-flight entry is gone).
+        doc.resource_ready(css_id, Ok(b"late".to_vec()));
+        assert!(doc.stylesheets_settled());
+        assert!(
+            matches!(
+                stored_resource(&doc, "link"),
+                Some(Err(ResourceError::Failed(_)))
+            ),
+            "a settled stylesheet keeps its original completion"
+        );
+    }
+
+    #[test]
+    fn test_unknown_and_duplicate_completions_are_ignored() {
+        let mut doc =
+            html::parse_html("<html><body><img src=\"x.png\"><img src=\"y.png\"></body></html>");
+        let loader = QueueLoader::new();
+        doc.discover_resources(&loader);
+        let (x_id, y_id) = {
+            let requests = loader.requests.borrow();
+            (requests[0].2, requests[1].2)
+        };
+
+        // Unknown id: ignored without state change.
+        doc.resource_ready(ResourceId::new(9999), Ok(b"ghost".to_vec()));
+        assert!(stored_resource(&doc, "img").is_none());
+
+        // First completion stores; a duplicate for the same id is ignored.
+        doc.resource_ready(x_id, Ok(b"first".to_vec()));
+        doc.resource_ready(x_id, Ok(b"second".to_vec()));
+        assert!(
+            matches!(stored_resource(&doc, "img"), Some(Ok(bytes)) if bytes == b"first"),
+            "exactly one completion per request; duplicates dropped"
+        );
+
+        // The other request still completes normally afterwards.
+        doc.resource_ready(y_id, Ok(b"y".to_vec()));
+        assert!(matches!(stored_resource(&doc, "img"), Some(Ok(_))));
+    }
+
+    #[test]
+    fn test_completion_for_freed_element_drops_bytes_but_settles() {
+        // Page mutation (1.9-era JS) can free an element mid-flight: the
+        // completion must drop its bytes without panicking, and the
+        // stylesheet counter must still settle.
+        let mut doc = html::parse_html(
+            "<html><head><link rel=\"stylesheet\" href=\"gone.css\"></head>\
+             <body><img src=\"also-gone.png\"></body></html>",
+        );
+        let loader = QueueLoader::new();
+        doc.discover_resources(&loader);
+
+        // Free both elements (zero JS handles: wiped immediately).
+        let freed: Vec<_> = doc
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| match node {
+                dom::Node::Element(data)
+                    if &*data.tag_name == "link" || &*data.tag_name == "img" =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(freed.len(), 2);
+        for id in freed {
+            doc.remove_node(id);
+        }
+
+        loader.deliver_all(&mut doc);
+        assert!(doc.stylesheets_settled(), "counter settles despite the freed element");
+        assert_eq!(doc.stored_resource_bytes(), 0, "bytes dropped with the element");
+    }
+
+    #[test]
+    fn test_stored_resource_bytes_counts_success_and_failure() {
+        let mut doc = html::parse_html(
+            "<html><head><link rel=\"stylesheet\" href=\"ok.css\"></head>\
+             <body><img src=\"bad.png\"></body></html>",
+        );
+        let loader = QueueLoader::failing("bad.png", "denied");
+        doc.discover_resources(&loader);
+        assert_eq!(doc.stored_resource_bytes(), 0, "nothing stored before completion");
+        loader.deliver_all(&mut doc);
+        // Ok payload is 7 bytes; the failure message is 6 bytes.
+        assert_eq!(doc.stored_resource_bytes(), 7 + 6);
+    }
+
+    #[test]
+    fn test_full_fixture_through_async_path_no_panic() {
+        // A real corpus page (A-2) through the complete async pipeline:
+        // parse -> discover -> deliver -> settled -> style -> layout -> draw.
+        let path = std::path::Path::new("../fixtures/a/A-2-hacker-news-item-thread/index.html");
+        let source = std::fs::read_to_string(path).expect("read A-2 fixture");
+        let mut doc = html::parse_html(&source);
+
+        let loader = QueueLoader::new();
+        let issued = doc.discover_resources(&loader);
+        // 1 stylesheet link + 1 script + 5 imgs (the icon/canonical links
+        // are not stylesheets and are not discovered).
+        assert_eq!(issued, 7);
+        assert!(!doc.stylesheets_settled());
+
+        loader.deliver_all(&mut doc);
+        assert!(doc.stylesheets_settled());
+        assert!(doc.stored_resource_bytes() > 0);
+
+        let stylesheet = doc.stylesheet.clone();
+        css::compute_styles(&mut doc, &stylesheet);
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        let root = layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+        assert!(doc.taffy_tree.layout(root).is_ok());
     }
 
     #[test]

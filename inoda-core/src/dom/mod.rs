@@ -25,7 +25,27 @@
 //! explicitly outside that estimate. A private `Viewport` defaults to 240x320
 //! and changes only through the validating, dirty-marking setter used by the
 //! versioned `hal::HostHal` contract.
+//!
+//! **Resource scheduling** (implementation-plan task 1.26): after parsing,
+//! `Document::discover_resources(&mut doc, loader)` walks the arena once and
+//! hands each discovered subresource (`link[rel=stylesheet]` href,
+//! `script[src]`, `img[src]`) to the host's `ResourceLoader` with an
+//! engine-issued `ResourceId`. The host completes each request through
+//! `Document::resource_ready(id, result)` after discovery returns — never
+//! re-entrantly inside `request()`. Fetched bytes are stored per element in
+//! `ElementData::resource` (no kind is stored; the tag provides context);
+//! `Document::stored_resource_bytes()` reports the stored byte capacity.
+//! Rendering gates on the outstanding-stylesheet count reaching zero
+//! (`stylesheets_settled`); failed stylesheets count as settled (fail-open).
+//! Late image/script completions store silently. A completion whose element
+//! was freed mid-flight drops the bytes but still settles the counter.
+//! Known scope limits: no byte caps (stylesheet caps are 2.26, script caps
+//! 1.16, image working-set 4.4), no URL deduplication or cache (6.3), no
+//! `data:` URLs (4.10), `srcset`-only images are not requested (4.9), and
+//! link `media`/`disabled` attributes are ignored — stylesheets load
+//! regardless until `@media` evaluation (2.9).
 
+use crate::ResourceError;
 use generational_arena::{Arena, Index};
 
 mod dump;
@@ -101,6 +121,22 @@ pub struct Document {
     /// Stylesheet invalidation flag. True if `<style>` tags were added or removed.
     pub styles_dirty: bool,
     pub taffy_tree: taffy::TaffyTree<TextMeasureContext>,
+    /// Next value to issue as a `ResourceId`; starts at 1, so 0 is never issued.
+    next_resource_id: u64,
+    /// In-flight resource requests: engine-issued id -> element and kind.
+    /// The mapping is resolved through the arena's generational check at
+    /// completion time, so a freed element drops its bytes without panicking.
+    resources: std::collections::HashMap<crate::ResourceId, ResourceRequest>,
+    /// Outstanding stylesheet requests. Rendering waits for this to reach
+    /// zero; failed stylesheets decrement it like successes (fail-open).
+    pending_stylesheets: usize,
+}
+
+/// Scheduler bookkeeping for one in-flight resource request.
+#[derive(Debug, Clone, Copy)]
+struct ResourceRequest {
+    element: NodeId,
+    kind: crate::ResourceKind,
 }
 
 /// A handle into the arena. Generational indices prevent ABA problems.
@@ -435,6 +471,14 @@ pub struct ElementData {
     pub layout_dirty: bool,
     /// Set true when attributes or classes mutate, demanding a CSS cascade recompute.
     pub styles_dirty: bool,
+    /// Completed fetch result for this element's discovered subresource
+    /// (implementation-plan task 1.26). `None` until the host completes the
+    /// request issued during `Document::discover_resources`. No kind is
+    /// stored: the tag provides the context (`link` = stylesheet bytes,
+    /// `script` = source text, `img` = encoded image bytes). Consumers attach
+    /// per tag: 2.11 walks `<link>`, 1.9b executes `<script>`, 4.x decodes
+    /// `<img>`. No byte caps at this level (2.26 / 1.16 / 4.4 own those).
+    pub resource: Option<Result<Vec<u8>, ResourceError>>,
 }
 
 impl ElementData {
@@ -454,6 +498,7 @@ impl ElementData {
             js_handles: 0,
             layout_dirty: false,
             styles_dirty: true,
+            resource: None,
         }
     }
 }
@@ -684,6 +729,9 @@ impl Default for Document {
             dirty: true,
             styles_dirty: true,
             taffy_tree: taffy::TaffyTree::new(),
+            next_resource_id: 1,
+            resources: std::collections::HashMap::new(),
+            pending_stylesheets: 0,
         }
     }
 }
@@ -760,6 +808,128 @@ impl Document {
             bytes += id.capacity();
         }
         bytes
+    }
+
+    /// Portable estimate of the resource bytes currently stored on elements
+    /// (implementation-plan task 1.26): successful fetches count their byte
+    /// capacity, failures count their message capacity. Reported separately
+    /// by hosts (`--mem`'s "stored resource bytes" line); it is not merged
+    /// into `estimate_memory_bytes` and must not be summed into a fictitious
+    /// allocator-exact total.
+    pub fn stored_resource_bytes(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter_map(|(_, node)| match node {
+                Node::Element(element) => element.resource.as_ref(),
+                _ => None,
+            })
+            .map(|result| match result {
+                Ok(bytes) => bytes.capacity(),
+                Err(error) => error.message().len(),
+            })
+            .sum()
+    }
+
+    /// One post-parse discovery pass (implementation-plan task 1.26).
+    ///
+    /// Walks the arena in document order and hands every discovered
+    /// subresource to the host loader with a fresh engine-issued
+    /// `ResourceId`: `link[rel~=stylesheet]` href (kind Stylesheet),
+    /// `script[src]` (Script), and `img[src]` (Image). Returns the number of
+    /// requests issued. Skipped silently: `<template>` subtrees (inert per
+    /// task 1.1), `data:` URLs (scheme support is 4.10), empty or missing
+    /// `href`/`src` attributes, `srcset`-only images (candidate selection is
+    /// 4.9 — an `img` with both `src` and `srcset` loads `src`), and `link`
+    /// elements whose rel does not include a `stylesheet` token (matching is
+    /// case-insensitive). Link `media`/`disabled` attributes are ignored:
+    /// stylesheets load regardless until `@media` evaluation (task 2.9).
+    /// There is no URL deduplication — duplicate hrefs issue duplicate
+    /// requests, each completed exactly once.
+    ///
+    /// The host must complete each request through `resource_ready` only
+    /// after this call returns; completing re-entrantly from inside
+    /// `ResourceLoader::request` would double-borrow the document.
+    pub fn discover_resources(&mut self, loader: &dyn crate::ResourceLoader) -> usize {
+        let mut issued = 0usize;
+        let mut stack = vec![self.root_id];
+
+        while let Some(current) = stack.pop() {
+            let Some(node) = self.nodes.get(current) else {
+                continue;
+            };
+            let element = match node {
+                Node::Element(data) => data,
+                Node::Root(_) => {
+                    push_children(&mut stack, self, current);
+                    continue;
+                }
+                Node::Text(_) | Node::Comment(_) | Node::Doctype(_) => continue,
+            };
+
+            // Inert template contents are never used, so they are never loaded.
+            if &*element.tag_name == "template" {
+                continue;
+            }
+            push_children(&mut stack, self, current);
+
+            let Some((kind, url)) = discover_candidate(element) else {
+                continue;
+            };
+
+            let id = crate::ResourceId::new(self.next_resource_id);
+            self.next_resource_id += 1;
+            if kind == crate::ResourceKind::Stylesheet {
+                self.pending_stylesheets += 1;
+            }
+            self.resources.insert(
+                id,
+                ResourceRequest {
+                    element: current,
+                    kind,
+                },
+            );
+            loader.request(&url, kind, id);
+            issued += 1;
+        }
+        issued
+    }
+
+    /// Complete one resource request (implementation-plan task 1.26).
+    ///
+    /// The host calls this exactly once per issued id, after discovery has
+    /// returned. Completions for unknown or already-completed ids are
+    /// ignored. A stylesheet completion decrements the outstanding-stylesheet
+    /// count whether it succeeded or failed (fail-open: a failed stylesheet
+    /// settles as rendered-unstyled). The result is stored on the issuing
+    /// element when it still exists (the arena's generational check rejects
+    /// freed indices); otherwise the bytes are dropped — the exactly-one-
+    /// completion contract still holds and the counter still settles.
+    pub fn resource_ready(&mut self, id: crate::ResourceId, result: Result<Vec<u8>, ResourceError>) {
+        let Some(request) = self.resources.remove(&id) else {
+            return;
+        };
+        if request.kind == crate::ResourceKind::Stylesheet {
+            self.pending_stylesheets = self.pending_stylesheets.saturating_sub(1);
+        }
+        if let Some(Node::Element(data)) = self.nodes.get_mut(request.element) {
+            data.resource = Some(result);
+        }
+    }
+
+    /// Number of stylesheet requests still outstanding.
+    pub fn pending_stylesheets(&self) -> usize {
+        self.pending_stylesheets
+    }
+
+    /// True when every stylesheet discovered by the last
+    /// `discover_resources` call has completed, successfully or not.
+    ///
+    /// Rendering gates on this. By the one-completion contract, once this is
+    /// true no further stylesheet completion can arrive, so there is no
+    /// re-style-on-late-completion path; late image/script completions store
+    /// silently and never un-settle the document.
+    pub fn stylesheets_settled(&self) -> bool {
+        self.pending_stylesheets == 0
     }
 
     pub fn add_node(&mut self, node: Node) -> NodeId {
@@ -1289,4 +1459,50 @@ impl Document {
 
         hit
     }
+}
+
+/// Pushes an element's children so a stack walk visits them in document order.
+fn push_children(stack: &mut Vec<NodeId>, document: &Document, element_id: NodeId) {
+    let mut children = Vec::new();
+    let mut child = document.first_child_of(element_id);
+    while let Some(c) = child {
+        children.push(c);
+        child = document.next_sibling_of(c);
+    }
+    for c in children.into_iter().rev() {
+        stack.push(c);
+    }
+}
+
+/// Returns the (kind, url) a discovered element should request, if any.
+fn discover_candidate(element: &ElementData) -> Option<(crate::ResourceKind, String)> {
+    let attribute = |name: &str| {
+        element
+            .attributes
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    };
+    let (kind, url) = if &*element.tag_name == "link" {
+        let rel = attribute("rel")?;
+        if !rel
+            .split_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        {
+            return None;
+        }
+        (crate::ResourceKind::Stylesheet, attribute("href")?)
+    } else if &*element.tag_name == "script" {
+        (crate::ResourceKind::Script, attribute("src")?)
+    } else if &*element.tag_name == "img" {
+        // srcset is ignored: with both present `src` loads, `srcset`-only
+        // images wait for candidate selection in task 4.9.
+        (crate::ResourceKind::Image, attribute("src")?)
+    } else {
+        return None;
+    };
+    if url.is_empty() || url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    Some((kind, url.to_string()))
 }

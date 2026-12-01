@@ -12,9 +12,9 @@
 //! glyph slices to allow for hardware-accelerated backends without
 //! CPU-side font-shaping dependencies. Ordinary children accumulate their DOM
 //! parent origin; absolute children resolve against the nearest positioned
-//! ancestor, matching `layout::dump_layout`. Comment, doctype, and
-//! `<template>` subtrees draw nothing: comments and doctypes have no render
-//! arm, and templates are inert per spec.
+//! ancestor, matching `layout::dump_layout`. Comment, doctype, and inert
+//! element subtrees (`dom::is_inert_element_name`: template, script, style,
+//! noscript) draw nothing.
 
 use cosmic_text::Buffer;
 use std::collections::HashMap;
@@ -88,9 +88,9 @@ pub fn draw_layout_tree<R: RendererBackend>(
                         continue;
                     }
 
-                    // Template contents are inert per spec: draw nothing for
-                    // the template element or its subtree.
-                    if &*data.tag_name == "template" {
+                    // Inert element subtrees (template/script/style/
+                    // noscript) draw nothing, including their text.
+                    if crate::dom::is_inert_element_name(&data.tag_name) {
                         continue;
                     }
 

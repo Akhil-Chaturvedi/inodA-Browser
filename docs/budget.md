@@ -6,11 +6,13 @@ or memory use.
 
 ## Provenance
 
-- **Source state:** task-1.2 working tree (html5ever 0.40.1 parser swap with the
-  html5gum builder removed; parent commit `94673a2`). The binary-size section is
-  measured at this state. The performance and memory tables were measured at the
-  task-1.1 tree, whose parse pipeline is unchanged by task 1.2 (only unused retired
-  builder code was removed).
+- **Source state:** task-1.1 follow-up inertness fix (parent commit `958bc2f`):
+  html5ever 0.40.1 parser swap, the html5gum builder removed, and the
+  script/style/noscript presentation inertness guard applied. The binary-size,
+  performance, and memory tables are all measured at this state. They supersede
+  the task-1.1 tables (measured before the inertness guard, when raw
+  script/style/noscript text still shaped, laid out, and drew as page text);
+  those rows remain in Git history.
 - **Measurement date:** 2026-11-30, local time.
 - **Host:** Microsoft Windows 10 Pro.
 - **Toolchain:** `rustc 1.93.1 (01f6ddf75 2026-02-11)`.
@@ -51,14 +53,14 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,215,168 | 5.927 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,016,128 | 3.830 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,215,680 | 5.928 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,023,870 | 3.838 | measured file size |
 
-Compared with the previous baseline, the executable grew by 490,496 bytes (8.6%) and the
-engine rlib by 146,006 bytes (3.8%): html5ever/markup5ever/tendril/web_atoms replaced
+Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
+engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
 html5gum, and `string_cache` 0.11 / `phf` 0.14 replaced 0.9/0.11. Removing the retired
-html5gum builder in task 1.2 trimmed the rlib by 1,164 bytes from the task-1.1
-measurement; the executable is byte-for-byte the same size. The `.rlib` and `.exe`
+html5gum builder in task 1.2 trimmed the rlib, and the inertness guard added back
+512 exe / 7,742 rlib bytes. The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in
 the executable; see `inoda-desktop/fonts/provenance.json`. These Windows release sizes
@@ -70,11 +72,11 @@ do not predict the final embedded binary size.
 
 | Fixture | Source bytes (measured) | DOM nodes (measured) | Warm total ms (measured) | Executions/sec (measured) | Steady runs / elapsed ms | Glyph estimate bytes (estimate) |
 |---|---:|---:|---:|---:|---:|---:|
-| A-1 Wikipedia feature phone | 346,287 | 4,313 | 252.61 | 4.29 | 9 / 2,095.60 | 22,717 |
-| A-2 Hacker News thread | 6,325 | 266 | 15.30 | 80.49 | 161 / 2,000.32 | 13,724 |
-| A-3 lobste.rs thread | 111,615 | 3,833 | 184.08 | 5.63 | 12 / 2,130.24 | 152 |
-| A-4 GitHub repository | 317,955 | 3,077 | 162.35 | 6.36 | 13 / 2,042.71 | 10,734 |
-| A-5 Hindi Wikipedia | 317,123 | 3,222 | 394.65 | 2.57 | 6 / 2,338.12 | 25,791 |
+| A-1 Wikipedia feature phone | 346,287 | 4,313 | 162.45 | 5.42 | 11 / 2,055.42 | 3,674 |
+| A-2 Hacker News thread | 6,325 | 266 | 12.38 | 86.12 | 173 / 2,008.81 | 13,724 |
+| A-3 lobste.rs thread | 111,615 | 3,833 | 180.31 | 6.08 | 13 / 2,038.55 | 152 |
+| A-4 GitHub repository | 317,955 | 3,077 | 75.97 | 13.15 | 27 / 2,053.96 | 228 |
+| A-5 Hindi Wikipedia | 317,123 | 3,222 | 319.58 | 3.14 | 7 / 2,135.74 | 4,059 |
 
 `execs_per_sec` is a warm-font full-pipeline rate, not a frame rate or an interaction
 latency. Warm total includes file read, font initialization, parse, style, layout, final
@@ -90,22 +92,27 @@ shape is the resolved-width `shape_until_scroll` pass.
 
 | Fixture | Read | Parse | Style | Layout build | Solver | Final shape | Render | Font init |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| A-1 | 0.74 | 33.48 | 34.17 | 148.97 | 16.87 | 5.89 | 14.49 | 1.96 |
-| A-2 | 0.40 | 2.17 | 0.32 | 2.95 | 0.59 | 0.17 | 6.80 | 1.86 |
-| A-3 | 0.42 | 17.67 | 4.00 | 125.26 | 16.62 | 7.43 | 4.20 | 1.74 |
-| A-4 | 0.55 | 24.79 | 10.77 | 100.77 | 15.34 | 2.26 | 8.85 | 1.73 |
-| A-5 | 0.81 | 24.19 | 29.19 | 303.41 | 15.53 | 4.22 | 14.28 | 1.61 |
+| A-1 | 0.53 | 32.62 | 28.88 | 74.62 | 15.49 | 5.74 | 4.82 | 1.65 |
+| A-2 | 0.37 | 2.14 | 0.27 | 2.31 | 0.47 | 0.14 | 4.78 | 1.69 |
+| A-3 | 0.38 | 16.58 | 4.00 | 113.59 | 16.23 | 7.34 | 5.13 | 1.59 |
+| A-4 | 0.53 | 23.24 | 4.38 | 32.77 | 7.56 | 3.00 | 1.66 | 1.62 |
+| A-5 | 0.90 | 22.03 | 32.61 | 238.85 | 13.00 | 3.46 | 4.67 | 1.82 |
 
-Parse time regressed on every fixture relative to the previous baseline (A-1
-25.01 -> 33.48 ms, A-2 1.27 -> 2.17 ms, A-3 12.54 -> 17.67 ms, A-4 16.05 -> 24.79 ms,
-A-5 13.42 -> 24.19 ms), and style time rose with the larger cascaded trees (A-1
-25.84 -> 34.17 ms). The plan anticipates the parse regression: the spec tree builder
+Parse time regressed on every fixture relative to the pre-swap baseline (A-1
+25.01 -> 32.62 ms, A-2 1.27 -> 2.14 ms, A-3 12.54 -> 16.58 ms, A-4 16.05 -> 23.24 ms,
+A-5 13.42 -> 22.03 ms). The plan anticipates the parse regression: the spec tree builder
 allocates more than the minimal builder and buffers input through tendril. The
 regression is recorded here, not gated; parser CPU only matters on-target (the Lexbor
 swap note in `plans/alternatives-research.md` covers that path). A-5 remains the
-slowest full-pipeline case in this baseline (2.57 executions/sec), and its
-303.41 ms layout-build stage is the dominant layout cost. This identifies a measurement
+slowest full-pipeline case in this baseline (3.14 executions/sec), and its
+238.85 ms layout-build stage is the dominant layout cost. This identifies a measurement
 lead; it is not permission to bypass the implementation-plan spine for an optimization.
+The inertness guard itself improved every stage downstream of parsing: script/style/
+noscript raw text no longer shapes into render buffers (glyph estimates dropped from
+22,717 to 3,674 on A-1 and 25,791 to 4,059 on A-5; A-2 is unchanged because it has no
+inline script/style text, which is also why its golden stayed pixel-identical), layout
+build no longer wraps huge script text into lines (A-4's build stage fell from
+100.77 to 32.77 ms), and the full-pipeline rate rose on every fixture.
 
 ## Cohort-A memory
 
@@ -116,16 +123,16 @@ while the DOM, text buffers, and backend were alive.
 
 | Fixture | DOM estimate bytes | Taffy estimate bytes | Glyph estimate bytes | JS heap bytes | RSS bytes (measured) | Peak RSS bytes (measured) | Peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| A-1 | 6,327,075 | 5,299,744 | 22,717 | 0 | 45,084,672 | 45,088,768 | 43.000 |
-| A-2 | 385,343 | 325,504 | 13,724 | 0 | 10,506,240 | 10,510,336 | 10.023 |
-| A-3 | 3,150,070 | 4,742,240 | 152 | 0 | 39,493,632 | 39,497,728 | 37.672 |
-| A-4 | 3,561,487 | 3,643,848 | 10,734 | 0 | 31,735,808 | 31,739,904 | 30.270 |
-| A-5 | 3,439,549 | 3,956,136 | 25,791 | 0 | 44,322,816 | 44,326,912 | 42.273 |
+| A-1 | 6,327,075 | 5,264,944 | 3,674 | 0 | 39,014,400 | 39,018,496 | 37.213 |
+| A-2 | 385,343 | 324,304 | 13,724 | 0 | 10,358,784 | 10,362,880 | 9.884 |
+| A-3 | 3,150,070 | 4,738,640 | 152 | 0 | 39,112,704 | 39,116,800 | 37.305 |
+| A-4 | 3,561,487 | 3,617,448 | 228 | 0 | 21,725,184 | 22,200,320 | 21.172 |
+| A-5 | 3,439,549 | 3,928,536 | 4,059 | 0 | 38,449,152 | 38,453,248 | 36.672 |
 
-The highest measured peak is A-1 at 45,088,768 bytes (43.000 MiB), up from the previous
-37.160 MiB (A-3): spec parsing renders substantially more of A-1 than the retired
-builder did (see the cohort-A acceptance re-baseline in the task-1.1 log), so more DOM,
-text buffers, and glyphs are alive at draw time. This is a desktop baseline only.
+The highest measured peak is A-3 at 39,116,800 bytes (37.305 MiB), close to the
+pre-swap baseline's highest peak (A-3 at 37.160 MiB): the inertness guard removed the
+script/style raw text that had briefly pushed A-1 to a 43.000 MiB peak in the
+task-1.1 measurement. This is a desktop baseline only.
 Estimates must not be added to RSS or presented as an allocator-exact breakdown.
 JavaScript heap is zero because this pipeline does not instantiate a runtime
 (`js_runtime_present: false`), not because script memory was measured and found

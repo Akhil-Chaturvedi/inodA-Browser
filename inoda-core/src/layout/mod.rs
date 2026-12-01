@@ -14,10 +14,10 @@
 //! All traversals (`prepare_text_buffers`, `build_taffy_node`, `finalize_text_measurements`)
 //! are iterative and stack-based to avoid stack overflow on deep DOM trees.
 //!
-//! Comment and doctype nodes get no Taffy node. `<template>` subtrees are
-//! inert per spec: text buffers are not prepared for them and neither the
-//! template element nor its contents receive layout boxes; diagnostics
-//! (`dump_layout`) still list them with null boxes.
+//! Comment and doctype nodes get no Taffy node. Subtrees of inert elements
+//! (`dom::is_inert_element_name`: `template`, `script`, `style`, `noscript`)
+//! get no text buffers or layout boxes; diagnostics (`dump_layout`) still
+//! list them with null boxes.
 //!
 //! `build_taffy_node` performs work conditionally:
 //! - **Structural Updates**: Taffy node children are only updated via
@@ -298,10 +298,10 @@ fn prepare_text_buffers(
 ) {
     let mut stack = vec![root_id];
     while let Some(node_id) = stack.pop() {
-        // Template contents are inert per spec: neither the template element
-        // nor its subtree gets text buffers or layout boxes.
+        // Inert element subtrees (template/script/style/noscript) get no text
+        // buffers or layout boxes.
         if let Some(crate::dom::Node::Element(d)) = document.nodes.get(node_id) {
-            if &*d.tag_name == "template" {
+            if crate::dom::is_inert_element_name(&d.tag_name) {
                 continue;
             }
         }
@@ -420,14 +420,15 @@ fn build_taffy_node(
         dfs_stack.push((nid, true));
 
         // Push children in reverse order so first child ends up on top.
-        // Text has no children; template contents are inert (no boxes) and
-        // comment/doctype nodes never have children.
+        // Text has no children; inert element subtrees (template/script/
+        // style/noscript) get no boxes, and comment/doctype nodes never
+        // have children.
         let is_text = matches!(document.nodes.get(nid), Some(crate::dom::Node::Text(_)));
-        let is_inert_template = matches!(
+        let is_inert_subtree = matches!(
             document.nodes.get(nid),
-            Some(crate::dom::Node::Element(d)) if &*d.tag_name == "template"
+            Some(crate::dom::Node::Element(d)) if crate::dom::is_inert_element_name(&d.tag_name)
         );
-        if !is_text && !is_inert_template {
+        if !is_text && !is_inert_subtree {
             let mut children = Vec::new();
             let mut child_id = document.first_child_of(nid);
             while let Some(c) = child_id {
@@ -462,10 +463,10 @@ fn build_taffy_node(
 
         if matches!(
             document.nodes.get(node_id),
-            Some(crate::dom::Node::Element(d)) if &*d.tag_name == "template"
+            Some(crate::dom::Node::Element(d)) if crate::dom::is_inert_element_name(&d.tag_name)
         ) {
-            // Template contents are inert per spec; the template element gets
-            // no box and is skipped by rendering. Dumps still show contents.
+            // Inert element subtrees (template/script/style/noscript) get no
+            // box and are skipped by rendering. Dumps still show contents.
             continue;
         }
 

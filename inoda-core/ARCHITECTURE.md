@@ -258,8 +258,11 @@ characters appends to the last text child), so node counts differ from the
 retired html5gum builder. Comments are stored as `Node::Comment` and the
 doctype as `Node::Doctype` (a child of the arena root); both are visible in
 `--dump-dom` but have no layout or render behavior. `<template>` contents are
-parsed as the template element's own children and skipped by layout and
-rendering (inert per spec); dumps still show them.
+parsed as the template element's own children, and `script`/`style`/
+`noscript` raw text is stored verbatim; all three (plus `noscript`'s
+scripting-enabled raw text) are skipped by layout and rendering through
+`dom::is_inert_element_name` — the hardcoded UA `display: none` equivalent
+until task 2.18 adds a real UA stylesheet. Dumps still show their contents.
 
 Attribute caps are enforced at the sink: first 32 attributes win
 (`MAX_ATTRIBUTES`), values truncate at 16 KB on a char boundary

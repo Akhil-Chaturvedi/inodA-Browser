@@ -659,6 +659,63 @@ mod tests {
             _ => panic!("expected element"),
         }
     }
+
+    #[test]
+    fn raw_text_elements_are_inert_but_dumped() {
+        // Regression guard for the html5ever swap: script/style/noscript raw
+        // text is stored per spec but must never be laid out or rendered as
+        // page text (it leaked as visible codelines before the guard).
+        let mut doc = parse_html(
+            "<head><title>T</title><style>p{color:red}</style><script>var a=1;</script></head><body><noscript>no js</noscript><p>live</p></body>",
+        );
+        let stylesheet = &doc.stylesheet;
+        assert!(
+            stylesheet.by_tag.contains_key(&string_cache::DefaultAtom::from("p")),
+            "style text still feeds the stylesheet"
+        );
+
+        // DOM keeps the raw text faithfully; dumps show it.
+        let dump = dump_dom(&doc);
+        assert!(dump.contains("var a=1;"), "{dump}");
+        assert!(dump.contains("p{color:red}"), "{dump}");
+        assert!(dump.contains("no js"), "{dump}");
+
+        let stylesheet2 = css::StyleSheet::default();
+        css::compute_styles(&mut doc, &stylesheet2);
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        crate::layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+
+        for tag in ["script", "style", "noscript"] {
+            let el = element_by_tag(&doc, tag).expect(tag);
+            match doc.nodes.get(el) {
+                Some(Node::Element(d)) => {
+                    assert!(
+                        d.taffy_node.is_none(),
+                        "{tag} must get no layout box"
+                    );
+                }
+                _ => panic!("expected element"),
+            }
+            let mut child = doc.first_child_of(el);
+            while let Some(c) = child {
+                match doc.nodes.get(c) {
+                    Some(Node::Text(t)) => {
+                        assert!(t.taffy_node.is_none(), "{tag} text must get no box");
+                    }
+                    _ => panic!("expected text child of {tag}"),
+                }
+                child = doc.next_sibling_of(c);
+            }
+        }
+        // The live paragraph and (pre-existing behavior, task 2.18 scope) the
+        // title text still lay out.
+        let live = element_by_tag(&doc, "p").expect("p");
+        match doc.nodes.get(live) {
+            Some(Node::Element(d)) => assert!(d.taffy_node.is_some(), "live p must be laid out"),
+            _ => panic!("expected element"),
+        }
+    }
 }
 
 /// Task-1.3 malformed-HTML corpus: each fixture in fixtures/malformed/ gets a

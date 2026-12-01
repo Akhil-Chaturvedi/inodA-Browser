@@ -34,6 +34,21 @@ mod tags;
 pub use dump::{dump_dom, dump_styles};
 pub(crate) use dump::{node_key, push_json_number, push_json_string};
 
+/// Elements whose subtrees layout and rendering skip entirely.
+///
+/// Until a UA stylesheet exists (implementation-plan task 2.18), this is the
+/// hardcoded equivalent of the UA `display: none` rules for raw-text and
+/// inert elements: `<script>` and `<noscript>` (scripting is always enabled
+/// in this engine, so `noscript` parses as raw text) would otherwise render
+/// their source as page text, and `<template>` contents are inert per spec.
+/// `<style>` text also feeds the stylesheet and must not double as visible
+/// text. `head`/`title` are deliberately absent: rendering their text is the
+/// pre-html5ever behavior the committed goldens encode, and task 2.18 owns
+/// hiding them.
+pub fn is_inert_element_name(name: &str) -> bool {
+    matches!(name, "template" | "script" | "style" | "noscript")
+}
+
 pub const MAX_ATTRIBUTES: usize = 32;
 pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 16384; // 16 KB per attribute
 /// Maximum number of DOM nodes allowed per document.

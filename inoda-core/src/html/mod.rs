@@ -23,7 +23,13 @@
 //!   attribute semantics (e.g. `xlink:href` prefixes) are out of scope.
 //! - `<template>` contents are parsed as the template element's children and
 //!   skipped by layout and rendering (inert per spec); they remain visible in
-//!   dumps. A separate document fragment is revisit-at-6.16 scope.
+//!   dumps. A separate document fragment is revisit-at-6.16 scope. The same
+//!   presentation guard covers `script`, `style`, and `noscript`
+//!   (`dom::is_inert_element_name`): their raw text is stored faithfully and
+//!   shown by dumps, but never laid out or drawn — the hardcoded equivalent
+//!   of UA `display: none` until task 2.18 adds a real UA stylesheet
+//!   (`head`/`title` are not yet covered and still lay out, matching the
+//!   pre-html5ever goldens).
 //! - Stylesheet collection happens once after `finish()` in document order;
 //!   final content is identical to the retired builder's mid-parse
 //!   accumulation.

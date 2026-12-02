@@ -4,7 +4,7 @@
 //! - `console.log`, `console.warn`, `console.error` (print to stdout)
 //! - `document.getElementById`, `document.querySelector` (return native `NodeHandle` objects)
 //! - `document.createElement`, `document.appendChild` (mutate the arena DOM)
-//! - `element.addEventListener` (registers callbacks; dispatched via `JsEngine::dispatch_event`)
+//! - `element.addEventListener` / `document.addEventListener` (flat registries; invoked by the event dispatch below)
 //! - `setTimeout`, `setInterval` (cooperative timer queue via `pump()`)
 //!
 //! DOM handles are exposed to JavaScript as native `NodeHandle` class instances
@@ -24,16 +24,27 @@
 //! the handle count. Detached nodes are cleared from the arena by the batched
 //! `collect_garbage()` sweep.
 //!
-//! Event dispatching fires target-level listeners first, then document-level
-//! listeners (minimal propagation covering the most common event pattern).
+//! **Event dispatch (task 1.4):** the engine owns the event state
+//! (`events::Event`); `JsEngine::dispatch_event` hands it to the JS-side
+//! `_triggerEvent` polyfill, which builds the spec-shaped event object
+//! listeners see (`type`, `target`, `currentTarget`, `key`, `code`,
+//! `keyCode`, `ctrlKey`/`altKey`/`shiftKey`/`metaKey`, `defaultPrevented`,
+//! `stopPropagation()`, `preventDefault()`). The dispatch target is
+//! force-wrapped (`_wrapNode` via `_nodeFromKeyRaw`) so `event.target` is
+//! valid even when the page never touched the node. The walk is flat
+//! target-then-document; listener-set flags are returned as
+//! [`DispatchResult`]. Capture/bubble phases, listener options
+//! (`capture`/`once`/`passive`), and `removeEventListener` land with task
+//! 1.5; keyboard events reach JS with 1.10 (the engine-side keyboard
+//! constructor lives in `events::Event::keyboard` for task 1.6).
 //!
 //! **Design decision — `Rc<RefCell<Document>>`:** The Document is held behind
 //! `Rc<RefCell<Document>>` rather than `Arc<Mutex<Document>>` because QuickJS is
 //! single-threaded. All JS operations are synchronous and serialized through the
 //! RefCell borrow. Reentrancy (a JS callback triggering another borrow) would panic,
 //! but the cooperative event loop architecture prevents this: `pump()` fires one
-//! callback at a time, and `dispatch_event` borrows for hit-test, releases, then
-//! borrows for JS execution. No callback can overlap with another borrow.
+//! callback at a time, and `dispatch_click` borrows for the hit-test, releases,
+//! then borrows for JS execution. No callback can overlap with another borrow.
 //!
 //! **Design decision — dual FinalizationRegistry:** `__nodeRegistry` and
 //! `__ephemeralRegistry` pair every `js_handles += 1` with exactly one GC decrement.
@@ -199,37 +210,95 @@ pub struct JsEngine {
     last_start_time: Rc<Cell<Option<Instant>>>,
 }
 
+/// Flags the JS-side dispatcher read back after one event walk.
+///
+/// The polyfill's walk owns these flags (listeners set them through
+/// `preventDefault()` / `stopPropagation()`); the engine trusts them as the
+/// single trust boundary between the two sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DispatchResult {
+    pub default_prevented: bool,
+    pub propagation_stopped: bool,
+}
+
 impl JsEngine {
-    /// Dispatches a DOM event to listeners registered on the hit node, then
-    /// to listeners registered on the document object. Failures are returned
-    /// so the host can log or ignore them; they are non-fatal for the engine.
-    pub fn dispatch_event(&self, x: f32, y: f32, event_type: &str) -> Result<(), JsEngineError> {
+    /// Pointer-click producer: hit-tests the logical coordinates and
+    /// dispatches a `click` [`Event`] targeted at the hit node. A miss
+    /// (no element hit) dispatches nothing and reports both flags unset;
+    /// the current hit-test contract is unchanged (task 2.16 refines it).
+    pub fn dispatch_click(&self, x: f32, y: f32) -> Result<DispatchResult, JsEngineError> {
         let hit = {
             let doc = self.document.borrow();
             doc.hit_test(x, y)
         };
-        if let Some(node_id) = hit {
-            self.last_start_time.set(Some(Instant::now()));
-            let event_type_str = event_type.to_string();
-            let res = self.context.with(|ctx| -> Result<(), JsEngineError> {
-                let globals = ctx.globals();
-                let doc_obj = js_try(globals.get::<_, rquickjs::Object>("document"), "document")?;
-                let dispatch_func =
-                    js_try(doc_obj.get::<_, rquickjs::Function>("_triggerEvent"), "_triggerEvent")?;
-                let (idx, generation) = node_id.into_raw_parts();
-                let arr = js_try(rquickjs::Array::new(ctx.clone()), "Array::new")?;
-                js_try(arr.set(0, idx as u64), "event key idx")?;
-                js_try(arr.set(1, generation), "event key gen")?;
-                js_try(
-                    dispatch_func.call::<_, ()>((arr, event_type_str)),
-                    "_triggerEvent call",
-                )?;
-                Ok(())
-            });
-            self.last_start_time.set(None);
-            res?;
+        match hit {
+            Some(node_id) => self.dispatch_event(crate::events::Event::new("click", node_id)),
+            None => Ok(DispatchResult::default()),
         }
-        Ok(())
+    }
+
+    /// Event-shaped dispatch entry: hands the [`Event`] to the JS-side
+    /// dispatcher, which fires target-level listeners and then document-level
+    /// listeners (flat walk; capture/bubble phases arrive with task 1.5).
+    ///
+    /// The dispatch target is force-wrapped (`_wrapNode`) at dispatch start so
+    /// ancestor listeners always read a valid `event.target` even when the
+    /// page never touched that node. The polyfill returns its
+    /// `default_prevented` / `propagation_stopped` flags and both are
+    /// surfaced here. Failures are returned so the host can log or ignore
+    /// them; they are non-fatal for the engine.
+    pub fn dispatch_event(&self, event: crate::events::Event) -> Result<DispatchResult, JsEngineError> {
+        self.last_start_time.set(Some(Instant::now()));
+        let res = self.context.with(|ctx| -> Result<DispatchResult, JsEngineError> {
+            let globals = ctx.globals();
+            let doc_obj = js_try(globals.get::<_, rquickjs::Object>("document"), "document")?;
+            let dispatch_func =
+                js_try(doc_obj.get::<_, rquickjs::Function>("_triggerEvent"), "_triggerEvent")?;
+
+            let descriptor = js_try(rquickjs::Object::new(ctx.clone()), "event descriptor")?;
+            js_try(descriptor.set("type", event.event_type.clone()), "event type")?;
+            let (idx, generation) = event.target.into_raw_parts();
+            let key_pair = js_try(rquickjs::Array::new(ctx.clone()), "event key pair")?;
+            js_try(key_pair.set(0, idx as u64), "event key idx")?;
+            js_try(key_pair.set(1, generation), "event key gen")?;
+            js_try(descriptor.set("target", key_pair), "event target")?;
+            match &event.key {
+                Some(key) => {
+                    let key_obj = js_try(rquickjs::Object::new(ctx.clone()), "event key object")?;
+                    js_try(key_obj.set("key", key.key.clone()), "event key string")?;
+                    js_try(key_obj.set("code", key.code.clone()), "event code")?;
+                    js_try(key_obj.set("keyCode", key.key_code), "event keyCode")?;
+                    js_try(descriptor.set("key", key_obj), "event key data")?;
+                }
+                None => {
+                    js_try(
+                        descriptor.set("key", rquickjs::Value::new_null(ctx.clone())),
+                        "event key null",
+                    )?;
+                }
+            }
+            let modifiers = js_try(rquickjs::Object::new(ctx.clone()), "event modifiers")?;
+            js_try(modifiers.set("ctrl", event.modifiers.ctrl), "event ctrl")?;
+            js_try(modifiers.set("alt", event.modifiers.alt), "event alt")?;
+            js_try(modifiers.set("shift", event.modifiers.shift), "event shift")?;
+            js_try(modifiers.set("meta", event.modifiers.meta), "event meta")?;
+            js_try(descriptor.set("modifiers", modifiers), "event modifiers set")?;
+
+            let result = js_try(
+                dispatch_func.call::<_, rquickjs::Object>((descriptor,)),
+                "_triggerEvent call",
+            )?;
+            let default_prevented =
+                js_try(result.get::<_, bool>("default_prevented"), "default_prevented")?;
+            let propagation_stopped =
+                js_try(result.get::<_, bool>("propagation_stopped"), "propagation_stopped")?;
+            Ok(DispatchResult {
+                default_prevented,
+                propagation_stopped,
+            })
+        });
+        self.last_start_time.set(None);
+        res
     }
 
     /// Fallible constructor. Prefer this in production so OOM / init failures surface to the host.
@@ -831,9 +900,62 @@ impl JsEngine {
                 "document _garbageCollectNodeRaw",
             )?;
 
+            // _nodeFromKeyRaw: builds a fresh NodeHandle for an arbitrary arena
+            // node, used by the dispatcher's force-wrap path so a dispatch target
+            // the page never touched still produces a valid event.target. The
+            // arena's generational check rejects freed/stale ids; every handle
+            // returned bumps js_handles and is paired with a FinalizationRegistry
+            // callback by _wrapNode.
+            let node_from_key_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move |idx: u32, generation: u64| -> Option<NodeHandle> {
+                        let node_id = NodeId::from_raw_parts(idx as usize, generation);
+                        let mut doc = doc_ref.borrow_mut();
+                        let live = match doc.nodes.get_mut(node_id) {
+                            Some(crate::dom::Node::Element(d)) => {
+                                d.js_handles += 1;
+                                true
+                            }
+                            Some(crate::dom::Node::Text(d)) => {
+                                d.js_handles += 1;
+                                true
+                            }
+                            Some(crate::dom::Node::Comment(d)) => {
+                                d.js_handles += 1;
+                                true
+                            }
+                            Some(crate::dom::Node::Doctype(d)) => {
+                                d.js_handles += 1;
+                                true
+                            }
+                            Some(crate::dom::Node::Root(d)) => {
+                                d.js_handles += 1;
+                                true
+                            }
+                            None => false,
+                        };
+                        if live {
+                            Some(NodeHandle::from_node_id(node_id))
+                        } else {
+                            None
+                        }
+                    }
+                }),
+                "Function _nodeFromKeyRaw",
+            )?;
+            js_try(
+                document_obj.set("_nodeFromKeyRaw", node_from_key_func),
+                "document _nodeFromKeyRaw",
+            )?;
             js_try(globals.set("document", document_obj), "globals document")?;
 
-            // Item 2: _triggerEvent now fires document-level listeners after target-level listeners
+            // The dispatcher polyfill is event-shaped (task 1.4): the engine
+            // owns the Event state, _triggerEvent builds the spec-shaped event
+            // object listeners see, force-wraps the target, fires the flat
+            // target-then-document walk, and returns the listener-set flags for
+            // the engine to read back. Phased capture/bubble dispatch replaces
+            // this flat walk in task 1.5.
             let _: () = js_try(
                 ctx.eval(
                     r#"
@@ -864,6 +986,18 @@ impl JsEngine {
                         return rawNode;
                     };
 
+                    document._forceWrapNode = function(keyPair) {
+                        let mapKey = BigInt(keyPair[0]) | (BigInt(keyPair[1]) << 32n);
+                        let cachedRef = document.__nodeCache.get(mapKey);
+                        if (cachedRef) {
+                            let cachedObj = cachedRef.deref();
+                            if (cachedObj) return cachedObj;
+                        }
+                        let raw = document._nodeFromKeyRaw(keyPair[0], keyPair[1]);
+                        if (!raw) return null;
+                        return document._wrapNode(raw);
+                    };
+
                     document.getElementById = function(id) {
                         return this._wrapNode(this._getElementByIdRaw(id));
                     };
@@ -878,19 +1012,45 @@ impl JsEngine {
                         this.__listeners[eventType] = this.__listeners[eventType] || [];
                         this.__listeners[eventType].push(cb);
                     };
-                    document._triggerEvent = function(keyPair, eventType) {
-                        let mapKey = BigInt(keyPair[0]) | (BigInt(keyPair[1]) << 32n);
-                        let cachedRef = document.__nodeCache.get(mapKey);
-                        if (!cachedRef) return;
-                        let target = cachedRef.deref();
-                        if (!target) return;
-                        let event = { target, type: eventType };
-                        if (target.__listeners && target.__listeners[eventType]) {
-                            for (let cb of target.__listeners[eventType]) cb(event);
+                    document._triggerEvent = function(descriptor) {
+                        let target = document._forceWrapNode(descriptor.target);
+                        if (!target) {
+                            return { default_prevented: false, propagation_stopped: false };
                         }
-                        if (document.__listeners && document.__listeners[eventType]) {
-                            for (let cb of document.__listeners[eventType]) cb(event);
+                        let event = {
+                            type: descriptor.type,
+                            target: target,
+                            currentTarget: target,
+                            key: descriptor.key ? descriptor.key.key : undefined,
+                            code: descriptor.key ? descriptor.key.code : undefined,
+                            keyCode: descriptor.key ? descriptor.key.keyCode : undefined,
+                            ctrlKey: descriptor.modifiers.ctrl,
+                            altKey: descriptor.modifiers.alt,
+                            shiftKey: descriptor.modifiers.shift,
+                            metaKey: descriptor.modifiers.meta,
+                            defaultPrevented: false,
+                            preventDefault: function() { this.defaultPrevented = true; },
+                            stopPropagation: function() { this.__propagationStopped = true; },
+                        };
+                        if (target.__listeners && target.__listeners[event.type]) {
+                            for (let cb of target.__listeners[event.type]) {
+                                event.currentTarget = target;
+                                cb(event);
+                            }
                         }
+                        if (event.__propagationStopped) {
+                            return { default_prevented: event.defaultPrevented, propagation_stopped: true };
+                        }
+                        if (document.__listeners && document.__listeners[event.type]) {
+                            for (let cb of document.__listeners[event.type]) {
+                                event.currentTarget = document;
+                                cb(event);
+                            }
+                        }
+                        return {
+                            default_prevented: event.defaultPrevented,
+                            propagation_stopped: !!event.__propagationStopped,
+                        };
                     };
                     "#,
                 ),
@@ -1140,5 +1300,224 @@ impl JsEngine {
         });
         self.last_start_time.set(None);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DispatchResult, JsEngine};
+    use crate::dom::{Document, Node, NodeId};
+    use crate::events::{Event, KeyData, Modifiers};
+
+    fn find_element(doc: &Document, tag: &str) -> NodeId {
+        doc.nodes
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::Element(data) if &*data.tag_name == tag => Some(id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("element <{tag}> not found"))
+    }
+
+    /// Reads a global set by a listener; keeps assertions in Rust.
+    fn read_global(engine: &JsEngine, name: &str) -> String {
+        engine
+            .execute_script(&format!("String(globalThis.{name})"))
+            .expect("read global")
+    }
+
+    #[test]
+    fn dispatch_event_delivers_event_object_fields_and_force_wraps_target() {
+        // The page registers only a document listener and never touches the
+        // target node, so the dispatcher must force-wrap it for event.target.
+        let doc = crate::html::parse_html("<body><p>target</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "document.addEventListener('click', function(e) {\
+                    globalThis.__seen = [\
+                        e.type,\
+                        e.target.tagName,\
+                        String(e.target === e.currentTarget),\
+                        String(e.currentTarget === document),\
+                        String(e.key), String(e.code), String(e.keyCode),\
+                        String(e.ctrlKey), String(e.altKey),\
+                        String(e.shiftKey), String(e.metaKey),\
+                        String(e.defaultPrevented),\
+                        typeof e.preventDefault, typeof e.stopPropagation\
+                    ].join('|');\
+                });",
+            )
+            .expect("register document listener");
+
+        let p_id = {
+            let doc = engine.document.borrow();
+            find_element(&doc, "p")
+        };
+        let result = engine
+            .dispatch_event(Event::new("click", p_id))
+            .expect("dispatch");
+        assert!(!result.default_prevented);
+        assert!(!result.propagation_stopped);
+        assert_eq!(
+            read_global(&engine, "__seen"),
+            "click|p|false|true|undefined|undefined|undefined|false|false|false|false|false|function|function"
+        );
+    }
+
+    #[test]
+    fn dispatch_event_surfaces_prevent_default_and_stop_propagation() {
+        let doc = crate::html::parse_html("<body><p>target</p></body>");
+        let p_id = {
+            let doc_ref = &doc;
+            find_element(doc_ref, "p")
+        };
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // Neither flag: listener runs but sets nothing.
+        engine
+            .execute_script(
+                "document.addEventListener('click', function(e) { globalThis.__ran = 'ran'; });",
+            )
+            .expect("register listener");
+        let result = engine.dispatch_event(Event::new("click", p_id)).expect("dispatch");
+        assert_eq!(read_global(&engine, "__ran"), "ran");
+        assert_eq!(result, DispatchResult::default());
+
+        // preventDefault is observable engine-side after the walk.
+        engine
+            .execute_script(
+                "document.addEventListener('cancel', function(e) { e.preventDefault(); });",
+            )
+            .expect("register listener");
+        let result = engine.dispatch_event(Event::new("cancel", p_id)).expect("dispatch");
+        assert!(result.default_prevented);
+        assert!(!result.propagation_stopped);
+
+        // stopPropagation skips the document-level phase but is still surfaced.
+        engine
+            .execute_script(
+                "document.addEventListener('stop', function(e) { globalThis.__docFired = 'no'; e.stopPropagation(); });\
+                 document.addEventListener('stop', function(e) { globalThis.__docFired = 'yes'; });\
+                 var __stopTarget = document.querySelector('p');\
+                 __stopTarget.addEventListener('stop', function(e) { globalThis.__targetFired = 'yes'; e.stopPropagation(); });",
+            )
+            .expect("register listeners");
+        engine
+            .execute_script("globalThis.__docFired = 'unset'; globalThis.__targetFired = 'unset';")
+            .expect("reset flags");
+        let result = engine.dispatch_event(Event::new("stop", p_id)).expect("dispatch");
+        assert!(result.propagation_stopped);
+        assert!(!result.default_prevented);
+        assert_eq!(read_global(&engine, "__targetFired"), "yes");
+        assert_eq!(read_global(&engine, "__docFired"), "unset");
+    }
+
+    #[test]
+    fn dispatch_click_resolves_target_through_hit_test_and_ignores_misses() {
+        let mut doc = crate::html::parse_html(
+            "<html><body><div id=\"a\"><p id=\"b\">hit</p></div></body></html>",
+        );
+        let stylesheet = crate::css::StyleSheet::default();
+        crate::css::compute_styles(&mut doc, &stylesheet);
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        crate::layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // Box center of the paragraph, read from the computed layout.
+        let (cx, cy) = {
+            let doc = engine.document.borrow();
+            let p_id = *doc.id_map.get("b").expect("p id");
+            let p_taffy = match doc.nodes.get(p_id) {
+                Some(Node::Element(data)) => data.taffy_node.expect("p taffy node"),
+                _ => panic!("p is not an element"),
+            };
+            let layout = doc.taffy_tree.layout(p_taffy).expect("p layout");
+            (
+                layout.location.x + layout.size.width / 2.0,
+                layout.location.y + layout.size.height / 2.0,
+            )
+        };
+
+        engine
+            .execute_script(
+                "var __b = document.getElementById('b');\
+                 __b.addEventListener('click', function(e) {\
+                    globalThis.__hit = String(e.target === __b) + '|' + e.target.tagName + '|' + String(e.currentTarget === __b);\
+                 });\
+                 document.addEventListener('click', function(e) {\
+                    globalThis.__docTarget = e.target.tagName;\
+                 });",
+            )
+            .expect("register listeners");
+
+        let result = engine.dispatch_click(cx, cy).expect("dispatch click");
+        assert!(!result.default_prevented);
+        assert!(!result.propagation_stopped);
+        assert_eq!(read_global(&engine, "__hit"), "true|p|true");
+        assert_eq!(read_global(&engine, "__docTarget"), "p");
+
+        // A miss dispatches nothing: no listeners run, both flags stay unset.
+        let result = engine.dispatch_click(10000.0, 10000.0).expect("dispatch miss");
+        assert_eq!(result, DispatchResult::default());
+        assert_eq!(read_global(&engine, "__docTarget"), "p");
+    }
+
+    #[test]
+    fn keyboard_event_dispatch_carries_key_fields_and_modifiers() {
+        let doc = crate::html::parse_html("<body><p>target</p></body>");
+        let p_id = find_element(&doc, "p");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "document.addEventListener('keydown', function(e) {\
+                    globalThis.__key = [\
+                        e.type, e.key, e.code, String(e.keyCode),\
+                        String(e.ctrlKey), String(e.altKey),\
+                        String(e.shiftKey), String(e.metaKey),\
+                        e.target.tagName\
+                    ].join('|');\
+                });",
+            )
+            .expect("register listener");
+
+        let event = Event::keyboard(
+            KeyData {
+                key: "A".to_string(),
+                code: "KeyA".to_string(),
+                key_code: 65,
+            },
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+            p_id,
+        );
+        let result = engine.dispatch_event(event).expect("dispatch key event");
+        assert!(!result.default_prevented);
+        assert!(!result.propagation_stopped);
+        assert_eq!(
+            read_global(&engine, "__key"),
+            "keydown|A|KeyA|65|true|false|true|false|p"
+        );
+    }
+
+    #[test]
+    fn dispatch_target_with_freed_node_id_reports_unset_flags() {
+        let doc = crate::html::parse_html("<body><p>target</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "document.addEventListener('click', function(e) { globalThis.__ran = 'yes'; });",
+            )
+            .expect("register listener");
+        // A stale generational id (freshly constructed) never resolves to a
+        // wrapper; the walk is skipped and both flags stay unset.
+        let stale = NodeId::from_raw_parts(9999, 9999);
+        let result = engine.dispatch_event(Event::new("click", stale)).expect("dispatch");
+        assert_eq!(result, DispatchResult::default());
+        assert_eq!(read_global(&engine, "__ran"), "undefined");
     }
 }

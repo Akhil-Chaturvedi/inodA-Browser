@@ -246,6 +246,12 @@ JavaScript object identity (`===`) is enforced via a `_wrapNode` WeakRef cache. 
 
 `NodeHandle` does not implement `Drop`. Nodes created by JavaScript persist in the arena until explicitly removed via `removeChild()`. When `removeChild()` detaches a subtree with zero JS handles, the subtree is wiped immediately rather than deferred to `collect_garbage()`. This prevents QuickJS garbage collection from triggering arena mutations on nodes that are still part of the tree.
 
+## Event dispatch
+
+The engine owns event state (`events::Event`: `event_type`, `target`, optional `key`, `modifiers`, and the `default_prevented` / `propagation_stopped` flags); the JS side owns listener invocation. Producers build an `Event` and call `JsEngine::dispatch_event`; the embedded `_triggerEvent` polyfill builds the spec-shaped event object listeners see, force-wraps the dispatch target through `_nodeFromKeyRaw` (so `event.target` is valid even when the page never touched the node), and returns the listener-set flags, which the engine surfaces as `DispatchResult`. The flags are the single trust boundary between the two sides: the propagation loop lives in the polyfill, and an engine-side loop would need a listener-sink abstraction with no producer until scripts execute (task 1.9).
+
+The walk is currently flat -- target listeners, then document listeners, with `currentTarget` bound per invocation (`document` for document-level listeners). Capture/bubble phases, the engine-computed propagation path, and listener options (`capture`/`once`/`passive`, `removeEventListener`) arrive with task 1.5. Until a runtime attaches to the pipeline, dispatch only happens through explicit `JsEngine` entries (`dispatch_click` today; the keyboard entry is 1.10), so a page cannot register listeners itself yet. PreventDefault observability is the API; default actions (activation) arrive with tasks 1.15/1.19.
+
 ## Positioning
 
 The engine supports `position: static` (default), `position: relative`, and `position: absolute` with `top`, `right`, `bottom`, `left` inset properties. CSS `static`, `relative`, and `absolute` map one-to-one to Taffy's corresponding positions. Inset values apply only to non-static positions. Absolute positioning removes the element from normal flow.

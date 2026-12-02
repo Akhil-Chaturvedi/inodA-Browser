@@ -25,6 +25,7 @@
 
 pub mod css;
 pub mod dom;
+pub mod events;
 pub mod html;
 pub mod hal;
 pub mod js;

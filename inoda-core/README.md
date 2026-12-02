@@ -143,6 +143,8 @@ Embeds QuickJS via `rquickjs`. `JsEngine` holds `Document` behind `Rc<RefCell<Do
 
 Use `JsEngine::try_new(document) -> Result<JsEngine, JsEngineError>` so runtime/context/Web API registration failures return to the host instead of panicking. `execute_script` and `dispatch_event` return `Result` for evaluation and dispatch errors.
 
+Event dispatch (task 1.4): the engine owns event state as `events::Event` (`event_type`, `target`, optional `key`, `modifiers`, plus the `default_prevented` / `propagation_stopped` flags). `JsEngine::dispatch_event(event)` runs the JS-side walk and returns a `DispatchResult` with those flags; `JsEngine::dispatch_click(x, y)` is the pointer producer (hit-test, then a `click` event; a miss dispatches nothing). The walk is currently flat -- target listeners, then document listeners -- with capture/bubble phases and listener options deferred to task 1.5, and keyboard events reach JS in task 1.10. Listeners receive a spec-shaped event object (`type`, `target`, `currentTarget`, `key`, `code`, `keyCode`, `ctrlKey`/`altKey`/`shiftKey`/`metaKey`, `defaultPrevented`, `stopPropagation()`, `preventDefault()`); the dispatch target is force-wrapped so `event.target` is valid even for nodes the page never touched.
+
 Exposed globals:
 - `console.log(msg)`, `console.warn(msg)`, `console.error(msg)` -- print to stdout
 - `document.getElementById(id)` -- returns a cached `NodeHandle` or null

@@ -31,7 +31,8 @@ src/
   dom/dump.rs -- iterative HTML and per-node computed-style JSON diagnostics
    html/mod.rs -- public parse_html; drives the html5ever tree builder
    html/sink.rs -- TreeSink implementation over the arena Document
-  hal.rs -- versioned HostHal/StorageHal traits and validating Viewport value
+   hal.rs -- versioned HostHal/InputHal/StorageHal traits and validating Viewport value
+   events.rs -- engine-side event state (Event, KeyData, Modifiers)
   session.rs -- session snapshot data model and non-persistent MemoryStorage
   css/mod.rs -- CSS parser, specificity, cascade, inheritance, shorthand expansion
   layout/mod.rs -- arena DOM -> TaffyTree builder, text buffer pre-population, dimension parsing
@@ -42,7 +43,13 @@ src/
 
 ### hal
 
-`HostHal` is the versioned host-facing engine contract (`HOST_HAL_API_VERSION = 1`). `Document` implements its `set_viewport(width, height)` transition: zero dimensions are rejected, changed dimensions update the private viewport and mark rendering dirty, and identical dimensions are no-ops. The host passes `document.viewport()` to the next layout. Tests in `hal.rs` cover validation, no-op behavior, and `100vw`/`50vh` at 240x320, 320x240, and back. `StorageHal` is the separate typed session-storage contract (`STORAGE_HAL_API_VERSION = 1`) with `load_session` and `save_session`; it does not mandate a byte format.
+`HostHal` is the versioned host-facing engine contract (`HOST_HAL_API_VERSION = 1`). `Document` implements its `set_viewport(width, height)` transition: zero dimensions are rejected, changed dimensions update the private viewport and mark rendering dirty, and identical dimensions are no-ops. The host passes `document.viewport()` to the next layout. Tests in `hal.rs` cover validation, no-op behavior, and `100vw`/`50vh` at 240x320, 320x240, and back.
+
+`InputHal` (plan task 1.6, `INPUT_HAL_API_VERSION = 1`) is the versioned host input contract, implemented by `Document` in the same pattern: `key(key, modifiers)` routes Tab/Shift-Tab through the focus model and builds the engine-side keyboard event for other keys (its JS dispatch is task 1.10, default actions 1.19), `pointer(x, y, modifiers)` hit-tests in logical pixels and focuses the nearest focusable ancestor of the hit (or blurs when none exists), `focus_node(id)`/`blur()` manage focus with an arena generational check, and `scroll(delta)` is contract-only until task 1.7. Two-tier dispatch reality: these entries never invoke JS listeners (that happens only through `JsEngine` dispatch entries) and `Document` holds no `JsEngine` reference.
+
+The focus model on `Document` keeps `active_element` (cleared when the focused node is removed), computes the Tab-reachable focusable set in document order (`a[href]`, `button`, `input`, `select`, `textarea`, any `tabindex` except `-1`, excluding `display: none`/`visibility: hidden` elements and inert/`display:none` subtrees; `tabindex`-value ordering is a documented limitation until task 1.29), and wraps Tab traversal at both ends. `document.activeElement` is exposed to JS (null when nothing is focused; browsers return `body` there -- the `body` getter is plan task 5.15). Focus ring painting arrives with tasks 2.4/2.5.
+
+`StorageHal` is the separate typed session-storage contract (`STORAGE_HAL_API_VERSION = 1`) with `load_session` and `save_session`; it does not mandate a byte format.
 
 ### session
 
@@ -60,7 +67,7 @@ Tag names are stored as `LocalName`, which is either `Standard(DefaultAtom)` for
 
 Attribute keys and values are stored as `String`. To prevent OOM attacks from unbounded attribute names, interning into the global `DefaultAtom` pool is intentionally avoided for attributes. For security, limits are enforced: `MAX_ATTRIBUTES` (32) per element during parsing and `setAttribute`, `MAX_ATTRIBUTE_VALUE_LEN` (16KB) per value. This ensures that memory consumption scales linearly with the DOM size and is fully reclaimed upon node destruction. IDs are also stored as `String` and indexed in an $O(1)$ `id_map`.
 
-`ComputedStyle` is stored directly inside `ElementData` for optimal L1 cache locality. It uses local enums (`DisplayKeyword`, `FlexDirectionKeyword`, `AlignItemsKeyword`, `JustifyContentKeyword`, `FlexWrapKeyword`) rather than Taffy-native types. `TextData` uses a lightweight `TextComputedStyle` struct containing only `font_size` and `color`, since text nodes do not have box layout properties. Both styles are populated once by `css::compute_styles()` during the cascade; layout and rendering read from these resolved fields without scanning style tuples. Storage is inline to eliminate the CPU overhead of deep-hashing style objects for deduplication.
+`ComputedStyle` is stored directly inside `ElementData` for optimal L1 cache locality. It uses local enums (`DisplayKeyword`, `FlexDirectionKeyword`, `AlignItemsKeyword`, `JustifyContentKeyword`, `FlexWrapKeyword`, `VisibilityKeyword`) rather than Taffy-native types. `TextData` uses a lightweight `TextComputedStyle` struct containing only `font_size` and `color`, since text nodes do not have box layout properties. Both styles are populated once by `css::compute_styles()` during the cascade; layout and rendering read from these resolved fields without scanning style tuples. Storage is inline to eliminate the CPU overhead of deep-hashing style objects for deduplication.
 
 `Document` fields:
 - `nodes: Arena<Node>` -- the arena
@@ -69,6 +76,7 @@ Attribute keys and values are stored as `String`. To prevent OOM attacks from un
 - `id_map: HashMap<String, NodeId>` -- O(1) `getElementById` lookup
 - `styles_dirty: bool` -- tracks if `<style>` tags were added or removed, triggering a clean stylesheet rebuild. Individual nodes also bear `styles_dirty` markers to skip cascade matching on unchanged subtrees.
 - `dead_nodes: Vec<NodeId>` -- iterative deletion queue used by `remove_node` and batched by `collect_garbage()`.
+- `active_element: Option<NodeId>` -- the focused element (`document.activeElement`), managed by the task-1.6 focus model and `InputHal`.
 
 Node deletion is iterative (queue-based) to avoid stack overflow on deeply nested trees. `dump_dom()` likewise uses an explicit event stack to serialize the current arena as indented HTML; it escapes text and attribute values, shows comments and the doctype like browser serialization, reconstructs `class`/inline-style storage only when no stored attribute already occupies that name, bounds indentation depth, and enforces a hard output cap. It is a diagnostic view of arena state, not a byte-faithful copy of the input HTML (see `dom/dump.rs` tests). `dump_styles()` emits document-order JSON for every root, element, text, comment, and doctype node: elements include every retained `ComputedStyle` field, text nodes include inherited font size and color, and `index:generation` IDs plus parent IDs support scripted joins with layout output. `Document::estimate_memory_bytes()` estimates arena and owned DOM allocations without platform APIs; selector/atom internals and allocator overhead are excluded.
 

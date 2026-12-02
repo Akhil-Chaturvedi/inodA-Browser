@@ -15,7 +15,21 @@
 //! rendering waits for the stylesheet set to settle. Stylesheets are fetched
 //! but not yet applied (2.11 — only inline `<style>` applies, so pages still
 //! render as unstyled flow on white), scripts are fetched but not executed
-//! (1.9), and there is no scrolling (1.7) or input.
+//! (1.9), and there is no scrolling (1.7).
+//!
+//! Task 1.6 wires the first live input path: keyboard events route through
+//! `InputHal::key` with a shell-side key-mapping table (minifb `Key` -> spec
+//! `key`/`code`/`keyCode`, edge-detected via `KeyRepeat::No`; the OS shell
+//! owns the T9 vocabulary later) and event-time modifier composition from
+//! polled keys; left-click press edges route through `InputHal::pointer`
+//! with coordinates converted from window pixels to the logical space by the
+//! blit scale. Input is gated on the settle boundary (pre-settle frames drop
+//! all input), Esc is intercepted by the window loop for close and never
+//! reaches the engine, and after input processing the shell re-runs the
+//! style -> layout -> draw pipeline when `Document::dirty` is set (the same
+//! full pipeline as a resize). Focus state changes repaint, but no focus
+//! ring paints yet (2.4/2.5), and without a script runtime (1.9) no JS
+//! listeners can fire from input -- focus/traversal work engine-side.
 //!
 //! `--render-test <png>` (task 0.5) renders a fixed rect+glyph sample to PNG.
 //! `--dump-dom <file.html>` (task 0.7) serializes the parsed arena as indented,
@@ -48,10 +62,11 @@ mod loader;
 mod memory;
 
 use cosmic_text::{Buffer, FontSystem};
-use inoda_core::hal::Viewport;
+use inoda_core::events::{KeyData, Modifiers};
+use inoda_core::hal::{InputHal, Viewport};
 use inoda_core::render::RendererBackend;
 use loader::FileResourceLoader;
-use minifb::{Key, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -63,6 +78,131 @@ const LOGICAL_H: usize = 320;
 const SCALE: usize = 2;
 const FPS_TARGET: usize = 60;
 const LOADING_FRAMES: usize = 120;
+
+/// Keys the desktop shell maps to engine key events (task 1.6). Escape is
+/// deliberately absent: the window loop intercepts it for close and it never
+/// reaches the engine (documented exception). Modifier keys are polled for
+/// event-time composition instead of being mapped.
+const MAPPED_KEYS: &[Key] = &[
+    Key::Enter,
+    Key::Tab,
+    Key::Backspace,
+    Key::Delete,
+    Key::Space,
+    Key::Left,
+    Key::Up,
+    Key::Right,
+    Key::Down,
+    Key::Home,
+    Key::End,
+    Key::PageUp,
+    Key::PageDown,
+    Key::A,
+    Key::B,
+    Key::C,
+    Key::D,
+    Key::E,
+    Key::F,
+    Key::G,
+    Key::H,
+    Key::I,
+    Key::J,
+    Key::K,
+    Key::L,
+    Key::M,
+    Key::N,
+    Key::O,
+    Key::P,
+    Key::Q,
+    Key::R,
+    Key::S,
+    Key::T,
+    Key::U,
+    Key::V,
+    Key::W,
+    Key::X,
+    Key::Y,
+    Key::Z,
+    Key::Key0,
+    Key::Key1,
+    Key::Key2,
+    Key::Key3,
+    Key::Key4,
+    Key::Key5,
+    Key::Key6,
+    Key::Key7,
+    Key::Key8,
+    Key::Key9,
+];
+
+/// Shell-side keyboard mapping (task 1.6): a minifb `Key` becomes the spec
+/// `key`/`code`/`keyCode` triple routed through `InputHal::key` (e.g. Enter
+/// -> "Enter"/"Enter"/13). This is the desktop-test mapping only; the T9
+/// keypad vocabulary is the OS shell's job later (the field-tested reference
+/// is the .brain/re/ SYNTHESIS 3.1 and POSSIBLE_ADAPTATIONS 4 sections, which
+/// also pin task 1.29's design). Letters report the shifted/unshifted `key`
+/// from the polled Shift state; digit shift symbols are not emulated.
+fn map_key(key: Key, shift: bool) -> Option<KeyData> {
+    fn data(key: &str, code: &str, key_code: u32) -> Option<KeyData> {
+        Some(KeyData {
+            key: key.to_string(),
+            code: code.to_string(),
+            key_code,
+        })
+    }
+    // minifb letters (A..=Z) and digits (Key0..=Key9) are contiguous blocks.
+    let discriminant = key as u8;
+    match key {
+        Key::Enter => data("Enter", "Enter", 13),
+        Key::Tab => data("Tab", "Tab", 9),
+        Key::Backspace => data("Backspace", "Backspace", 8),
+        Key::Delete => data("Delete", "Delete", 46),
+        Key::Space => data(" ", "Space", 32),
+        Key::Left => data("ArrowLeft", "ArrowLeft", 37),
+        Key::Up => data("ArrowUp", "ArrowUp", 38),
+        Key::Right => data("ArrowRight", "ArrowRight", 39),
+        Key::Down => data("ArrowDown", "ArrowDown", 40),
+        Key::Home => data("Home", "Home", 36),
+        Key::End => data("End", "End", 35),
+        Key::PageUp => data("PageUp", "PageUp", 33),
+        Key::PageDown => data("PageDown", "PageDown", 34),
+        _ if (Key::A as u8..=Key::Z as u8).contains(&discriminant) => {
+            let upper = (b'A' + (discriminant - Key::A as u8)) as char;
+            let produced = if shift { upper } else { upper.to_ascii_lowercase() };
+            data(&produced.to_string(), &format!("Key{upper}"), upper as u32)
+        }
+        _ if (Key::Key0 as u8..=Key::Key9 as u8).contains(&discriminant) => {
+            let digit = discriminant - Key::Key0 as u8;
+            let produced = (b'0' + digit) as char;
+            data(
+                &produced.to_string(),
+                &format!("Digit{digit}"),
+                48 + digit as u32,
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Composes the event-time modifier state from polled modifier keys.
+fn compose_modifiers(ctrl: bool, alt: bool, shift: bool, meta: bool) -> Modifiers {
+    Modifiers {
+        ctrl,
+        alt,
+        shift,
+        meta,
+    }
+}
+
+/// Polls the window's modifier keys at event time (task 1.6 wiring).
+fn poll_modifiers(window: &Window) -> Modifiers {
+    compose_modifiers(
+        window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl),
+        window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt),
+        window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift),
+        window.is_key_down(Key::LeftSuper) || window.is_key_down(Key::RightSuper),
+    )
+}
 
 const COL_BG: u32 = 0xFF14171A;
 const COL_BAR: u32 = 0xFF1E2226;
@@ -512,6 +652,23 @@ impl PageRenderState {
         );
         Ok(backend.pixmap)
     }
+
+    /// Dirty-driven re-render (task 1.6): re-runs style -> layout -> draw when
+    /// `Document::dirty` is set (the same full pipeline as a viewport change;
+    /// a full re-run is acceptable at corpus scale -- draw-only optimization
+    /// is deferred until tasks 2.4/2.5 make focus visually meaningful) and
+    /// clears the flag. The resize path shares this method so both routes
+    /// leave the dirty flag clean.
+    fn rerender(&mut self, viewport: Viewport) -> Result<Pixmap, String> {
+        {
+            let mut doc = self.document.borrow_mut();
+            let stylesheet = doc.stylesheet.clone();
+            inoda_core::css::compute_styles(&mut doc, &stylesheet);
+        }
+        let pixmap = self.render(viewport)?;
+        self.document.borrow_mut().dirty = false;
+        Ok(pixmap)
+    }
 }
 
 fn parse_viewport(value: &str) -> Result<Viewport, String> {
@@ -757,6 +914,7 @@ fn run_window(mut screen: Screen) {
     };
     let mut page_dirty = matches!(&screen, Screen::Page { .. });
     let mut unsettled_frames = 0usize;
+    let mut prev_mouse_down = false;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         let current_size = window.get_size();
@@ -777,7 +935,7 @@ fn run_window(mut screen: Screen) {
                 )
                 .expect("clamped window viewport is nonzero");
                 if next != *viewport {
-                    match state.render(next) {
+                    match state.rerender(next) {
                         Ok(rendered) => {
                             *pixmap = rendered;
                             *viewport = next;
@@ -807,19 +965,73 @@ fn run_window(mut screen: Screen) {
                 &mut buf,
                 window_size.0,
             );
-        } else if let Screen::Page { state, pixmap, .. } = &screen {
+        } else if let Screen::Page {
+            state,
+            pixmap,
+            viewport,
+        } = &mut screen
+        {
             if state.document.borrow().stylesheets_settled() {
+                // Input path (task 1.6): the first live input route. Keyboard
+                // events use edge detection (minifb does not emulate OS key
+                // repeat, so holding Tab traverses once -- documented
+                // limitation; the OS shell owns repeat later); modifiers are
+                // composed from polled keys at event time. Mouse clicks use
+                // press-edge detection, coordinates converted from window
+                // pixels to the logical space by the blit scale. Pointer-move
+                // tracking is out of scope. Esc is intercepted by the window
+                // loop above and never reaches the engine.
+                let modifiers = poll_modifiers(&window);
+                for mapped in MAPPED_KEYS {
+                    if window.is_key_pressed(*mapped, KeyRepeat::No) {
+                        if let Some(key_data) = map_key(*mapped, modifiers.shift) {
+                            let mut doc = state.document.borrow_mut();
+                            InputHal::key(&mut *doc, key_data, modifiers);
+                        }
+                    }
+                }
+                let mouse_down = window.get_mouse_down(MouseButton::Left);
+                if mouse_down && !prev_mouse_down {
+                    if let Some((window_x, window_y)) =
+                        window.get_unscaled_mouse_pos(MouseMode::Clamp)
+                    {
+                        let mut doc = state.document.borrow_mut();
+                        InputHal::pointer(
+                            &mut *doc,
+                            window_x / SCALE as f32,
+                            window_y / SCALE as f32,
+                            modifiers,
+                        );
+                    }
+                }
+                prev_mouse_down = mouse_down;
+
+                // Dirty-driven re-render: focus state changes mark the
+                // document dirty (no focus ring painting yet -- 2.4/2.5).
+                if state.document.borrow().dirty {
+                    match state.rerender(*viewport) {
+                        Ok(rendered) => {
+                            *pixmap = rendered;
+                            page_dirty = true;
+                        }
+                        Err(error) => eprintln!("input re-render failed: {error}"),
+                    }
+                }
+
                 if page_dirty {
                     blit_page_2x(pixmap, &mut buf, window_size.0);
                     page_dirty = false;
                 }
             } else {
-                // Settle gate (task 1.26): draw the 0.4 loading chrome until
-                // the stylesheet set settles, then present the page. The
-                // file loader completes every request before the window
-                // opens, so interactive runs take the page branch
-                // immediately; an asynchronous host loader would hold this
-                // chrome while its requests are in flight.
+                // Settle gate (tasks 1.26 + 1.6): draw the 0.4 loading chrome
+                // until the stylesheet set settles, then present the page.
+                // While pre-settle, ALL key/pointer events are dropped -- the
+                // engine contract (computed styles, layout, focusable walk)
+                // only holds for a settled, rendered document. The file
+                // loader completes every request before the window opens, so
+                // interactive runs take the page branch immediately; an
+                // asynchronous host loader would hold this chrome while its
+                // requests are in flight.
                 logical.fill(COL_BG);
                 draw_loading(&mut logical, unsettled_frames);
                 unsettled_frames += 1;
@@ -998,5 +1210,77 @@ mod viewport_tests {
         assert!(parse_viewport("0x320").is_err());
         assert!(parse_viewport("320x0").is_err());
         assert!(parse_viewport("widexhigh").is_err());
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::{compose_modifiers, map_key, MAPPED_KEYS};
+    use inoda_core::events::Modifiers;
+    use minifb::Key;
+
+    #[test]
+    fn key_mapping_produces_spec_triples() {
+        let enter = map_key(Key::Enter, false).expect("Enter mapped");
+        assert_eq!(
+            (enter.key.as_str(), enter.code.as_str(), enter.key_code),
+            ("Enter", "Enter", 13)
+        );
+        let tab = map_key(Key::Tab, false).expect("Tab mapped");
+        assert_eq!((tab.key.as_str(), tab.code.as_str(), tab.key_code), ("Tab", "Tab", 9));
+        let left = map_key(Key::Left, false).expect("Left mapped");
+        assert_eq!(
+            (left.key.as_str(), left.code.as_str(), left.key_code),
+            ("ArrowLeft", "ArrowLeft", 37)
+        );
+        let space = map_key(Key::Space, false).expect("Space mapped");
+        assert_eq!((space.key.as_str(), space.code.as_str(), space.key_code), (" ", "Space", 32));
+    }
+
+    #[test]
+    fn key_mapping_letters_report_shifted_key_and_constant_code() {
+        let unshifted = map_key(Key::A, false).expect("A mapped");
+        assert_eq!(
+            (unshifted.key.as_str(), unshifted.code.as_str(), unshifted.key_code),
+            ("a", "KeyA", 65)
+        );
+        let shifted = map_key(Key::A, true).expect("A mapped with shift");
+        assert_eq!(
+            (shifted.key.as_str(), shifted.code.as_str(), shifted.key_code),
+            ("A", "KeyA", 65)
+        );
+        let digit = map_key(Key::Key5, false).expect("5 mapped");
+        assert_eq!(
+            (digit.key.as_str(), digit.code.as_str(), digit.key_code),
+            ("5", "Digit5", 53)
+        );
+    }
+
+    #[test]
+    fn key_mapping_table_covers_its_keys_and_rejects_unmapped() {
+        // Every key the input loop iterates must produce a mapping.
+        for key in MAPPED_KEYS {
+            assert!(map_key(*key, false).is_some(), "{key:?} must be mapped");
+        }
+        // Modifiers, Escape, and unknown keys map to nothing: modifiers are
+        // polled for composition, and Escape is intercepted by the window
+        // loop for close (never reaches the engine).
+        assert!(map_key(Key::Escape, false).is_none());
+        assert!(map_key(Key::LeftShift, false).is_none());
+        assert!(map_key(Key::LeftCtrl, false).is_none());
+        assert!(map_key(Key::Unknown, false).is_none());
+        assert!(map_key(Key::F5, false).is_none());
+    }
+
+    #[test]
+    fn modifier_composition_reflects_polled_keys() {
+        assert_eq!(compose_modifiers(false, false, false, false), Modifiers::default());
+        let modifiers = compose_modifiers(true, false, true, false);
+        assert!(modifiers.ctrl);
+        assert!(!modifiers.alt);
+        assert!(modifiers.shift);
+        assert!(!modifiers.meta);
+        let modifiers = compose_modifiers(false, true, false, true);
+        assert!(modifiers.alt && modifiers.meta && !modifiers.ctrl && !modifiers.shift);
     }
 }

@@ -120,6 +120,10 @@ pub struct Document {
     pub dirty: bool,
     /// Stylesheet invalidation flag. True if `<style>` tags were added or removed.
     pub styles_dirty: bool,
+    /// The focused element (`document.activeElement`), or None when nothing
+    /// is focused (browsers report `body` there; the `body` getter is plan
+    /// task 5.15). Managed by the task-1.6 focus model and `InputHal`.
+    pub active_element: Option<NodeId>,
     pub taffy_tree: taffy::TaffyTree<TextMeasureContext>,
     /// Next value to issue as a `ResourceId`; starts at 1, so 0 is never issued.
     next_resource_id: u64,
@@ -385,13 +389,15 @@ impl PropertyName {
     ///
     /// Only properties with corresponding `ComputedStyle` fields that are actually
     /// applied during the cascade are listed here. Unimplemented properties
-    /// (FontFamily, FontWeight, LineHeight, TextAlign, Visibility) are parsed
+    /// (FontFamily, FontWeight, LineHeight, TextAlign) are parsed
     /// and stored but silently discarded — marking them inheritable would waste
-    /// cascade time propagating values that are never applied.
+    /// cascade time propagating values that are never applied. `Visibility` is
+    /// applied and inherited since plan task 1.6 (the focusable computation
+    /// reads the computed value).
     pub fn is_inheritable(&self) -> bool {
         matches!(
             self,
-            PropertyName::Color | PropertyName::FontSize
+            PropertyName::Color | PropertyName::FontSize | PropertyName::Visibility
         )
     }
 
@@ -589,6 +595,16 @@ pub enum FlexWrapKeyword { Wrap, WrapReverse, NoWrap }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PositionKeyword { Static, Relative, Absolute }
 
+/// Computed `visibility` keyword (plan task 1.6).
+///
+/// The engine parses `visibility` but previously discarded it; the focusable
+/// computation needs the computed value for the spec's "being rendered"
+/// requirement, so it is now applied and inherited by the cascade like any
+/// other computed property. `hidden` and `collapse` both exclude an element
+/// from the Tab-reachable set (and from click-to-focus resolution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityKeyword { Visible, Hidden, Collapse }
+
 /// Pre-calculated native CSS properties to eliminate O(N) tuple lookups during Layout and Rendering loops.
 ///
 /// **Design decision — monolithic struct (~300 bytes):** All CSS properties are stored
@@ -625,6 +641,7 @@ pub struct ComputedStyle {
     pub position: PositionKeyword,
     /// Top, Right, Bottom, Left inset values.
     pub inset: [StyleValue; 4],
+    pub visibility: VisibilityKeyword,
 }
 
 // Eq on float-containing struct — safe by construction, see StyleValue Eq comment.
@@ -672,6 +689,7 @@ impl Default for ComputedStyle {
             flex_shrink: 1.0,
             position: PositionKeyword::Static,
             inset: [StyleValue::Auto, StyleValue::Auto, StyleValue::Auto, StyleValue::Auto],
+            visibility: VisibilityKeyword::Visible,
         }
     }
 }
@@ -728,6 +746,7 @@ impl Default for Document {
             dead_nodes: Vec::new(),
             dirty: true,
             styles_dirty: true,
+            active_element: None,
             taffy_tree: taffy::TaffyTree::new(),
             next_resource_id: 1,
             resources: std::collections::HashMap::new(),
@@ -1193,7 +1212,17 @@ impl Document {
     /// memory leaks. This is the public API for JS `removeChild`.
     pub fn remove_child(&mut self, parent_id: NodeId, child_id: NodeId) {
         self.dirty = true;
-        
+
+        // Clear focus when the focused node is the removed node or inside the
+        // removed subtree (checked before the subtree is wiped; the plan pins
+        // the removed-node case, and covering the subtree keeps the field
+        // from dangling).
+        if let Some(active) = self.active_element {
+            if self.is_in_subtree(active, child_id) {
+                self.active_element = None;
+            }
+        }
+
         // If we are removing a <style> tag, mark styles as dirty
         if let Some(Node::Element(data)) = self.nodes.get(child_id) {
             if &*data.tag_name == "style" {
@@ -1214,8 +1243,7 @@ impl Document {
     /// Unlinks a child from its parent's child list and the sibling chain.
     /// Performs pointer surgery only — does NOT wipe the node from the arena.
     /// Used by `append_child` to detach from old parent before re-linking.
-    fn unlink_child(&mut self, parent_id: NodeId, child_id: NodeId) {
-        let prev = self.prev_sibling_of(child_id);
+    fn unlink_child(&mut self, parent_id: NodeId, child_id: NodeId) {        let prev = self.prev_sibling_of(child_id);
         let next = self.next_sibling_of(child_id);
 
         if let Some(parent) = self.nodes.get_mut(parent_id) {
@@ -1423,6 +1451,190 @@ impl Document {
             current = self.parent_of(id);
         }
         path
+    }
+
+    // -----------------------------------------------------------------------
+    // Focus model (implementation-plan task 1.6)
+    // -----------------------------------------------------------------------
+
+    /// The keyboard [`Event`] constructor helper with the engine-side target
+    /// rule (plan task 1.4/1.6): the target is `active_element` when something
+    /// is focused, else the arena root. `InputHal::key` calls this; the
+    /// `JsEngine` keyboard dispatch entry arrives with task 1.10, so nothing
+    /// consumes the event yet beyond engine state.
+    pub fn keyboard_event(
+        &self,
+        key: crate::events::KeyData,
+        modifiers: crate::events::Modifiers,
+    ) -> crate::events::Event {
+        let target = self.active_element.unwrap_or(self.root_id);
+        crate::events::Event::keyboard(key, modifiers, target)
+    }
+
+    /// Whether the element is Tab-reachable (the focusable computation).
+    ///
+    /// Focusable: `a[href]` (an anchor without `href` is not focusable),
+    /// `button`, `input`, `select`, `textarea`, or any element with a
+    /// `tabindex` attribute except `tabindex="-1"` (programmatically
+    /// focusable via [`Document::focus_node`], never Tab-reachable).
+    /// Excluded: elements whose computed style is `display: none` or
+    /// `visibility: hidden` (the spec's "being rendered" requirement;
+    /// computed styles exist post-cascade, and `InputHal` runs only after
+    /// settle). `tabindex`-value ordering is a documented limitation until
+    /// plan task 1.29.
+    fn is_focusable_element(&self, data: &ElementData) -> bool {
+        if data.computed.display == DisplayKeyword::None {
+            return false;
+        }
+        if data.computed.visibility != VisibilityKeyword::Visible {
+            return false;
+        }
+        let tag: &str = &data.tag_name;
+        if matches!(tag, "button" | "input" | "select" | "textarea") {
+            return true;
+        }
+        if tag == "a" {
+            return data.attributes.iter().any(|(key, _)| key == "href");
+        }
+        if data.attributes.iter().any(|(key, _)| key == "tabindex") {
+            let tabindex = data
+                .attributes
+                .iter()
+                .find(|(key, _)| key == "tabindex")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            return tabindex != "-1";
+        }
+        false
+    }
+
+    /// The Tab-reachable focusable set in document order.
+    ///
+    /// Recomputed on every call (Tab traversal re-reads it at each keypress;
+    /// stale lists are never cached). Inert `<template>` (and other inert
+    /// raw-text) subtrees are skipped entirely, as are subtrees of
+    /// `display: none` elements (an unrendered ancestor hides its whole
+    /// subtree, mirroring `hit_test`'s skip; `visibility` needs no subtree
+    /// rule because the cascade inherits it and descendants may re-show).
+    pub fn focusable_elements(&self) -> Vec<NodeId> {
+        let mut result = Vec::new();
+        let mut stack = vec![(self.root_id, false)];
+        while let Some((node_id, subtree_skipped)) = stack.pop() {
+            let mut skip_subtree = subtree_skipped;
+            match self.nodes.get(node_id) {
+                Some(Node::Element(data)) => {
+                    if data.computed.display == DisplayKeyword::None
+                        || is_inert_element_name(&data.tag_name)
+                    {
+                        skip_subtree = true;
+                    } else if !subtree_skipped && self.is_focusable_element(data) {
+                        result.push(node_id);
+                    }
+                }
+                Some(Node::Text(_)) | Some(Node::Comment(_)) | Some(Node::Doctype(_)) => {}
+                Some(Node::Root(_)) | None => {}
+            }
+            let mut children = Vec::new();
+            let mut child = self.first_child_of(node_id);
+            while let Some(c) = child {
+                children.push(c);
+                child = self.next_sibling_of(c);
+            }
+            for c in children.into_iter().rev() {
+                stack.push((c, skip_subtree));
+            }
+        }
+        result
+    }
+
+    /// Programmatically focuses an element (`focus_node` input entry).
+    ///
+    /// An invalid or freed id (arena generational check) is a no-op, as is a
+    /// non-element id. Focus changes mark the document dirty (repaint); focus
+    /// ring painting arrives with tasks 2.4/2.5.
+    pub fn focus_node(&mut self, id: NodeId) {
+        if !matches!(self.nodes.get(id), Some(Node::Element(_))) {
+            return;
+        }
+        if self.active_element != Some(id) {
+            self.active_element = Some(id);
+            self.dirty = true;
+        }
+    }
+
+    /// Clears focus (the `blur` input entry). No-op when nothing is focused.
+    pub fn blur(&mut self) {
+        if self.active_element.is_some() {
+            self.active_element = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Sequential focus navigation: Tab moves focus forward, Shift-Tab
+    /// backward among the focusable set, wrapping at both ends (last ->
+    /// first, first -> last). With nothing focused (or a focused node that
+    /// is no longer in the set), Tab focuses the first focusable and Shift-Tab
+    /// the last; an empty focusable set is a no-op.
+    pub fn traverse_focus(&mut self, forward: bool) {
+        let list = self.focusable_elements();
+        if list.is_empty() {
+            return;
+        }
+        let position = self
+            .active_element
+            .and_then(|id| list.iter().position(|&n| n == id));
+        let next = match position {
+            Some(index) => {
+                if forward {
+                    list[(index + 1) % list.len()]
+                } else {
+                    list[(index + list.len() - 1) % list.len()]
+                }
+            }
+            None => {
+                if forward {
+                    list[0]
+                } else {
+                    list[list.len() - 1]
+                }
+            }
+        };
+        if self.active_element != Some(next) {
+            self.active_element = Some(next);
+            self.dirty = true;
+        }
+    }
+
+    /// Resolves a pointer-click hit (an element or a text node; `hit_test` is
+    /// deepest-wins over all laid-out boxes) to the focus target: walking
+    /// self + ancestors for the nearest focusable element (a `<strong>`
+    /// inside `<a href>` resolves to the anchor; a text-node hit resolves via
+    /// its parent element). `None` means no focusable ancestor: the click
+    /// blurs to no-focus (our body-equivalent).
+    pub fn focus_target_for_hit(&self, hit: NodeId) -> Option<NodeId> {
+        let mut current = Some(hit);
+        while let Some(id) = current {
+            if let Some(Node::Element(data)) = self.nodes.get(id) {
+                if self.is_focusable_element(data) {
+                    return Some(id);
+                }
+            }
+            current = self.parent_of(id);
+        }
+        None
+    }
+
+    /// True when `node` is `ancestor` or a descendant of it (parent-pointer
+    /// walk; used to clear focus on subtree removal).
+    fn is_in_subtree(&self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.parent_of(id);
+        }
+        false
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<NodeId> {

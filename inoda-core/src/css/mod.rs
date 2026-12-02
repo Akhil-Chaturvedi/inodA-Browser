@@ -875,6 +875,7 @@ pub fn compute_styles(document: &mut crate::dom::Document, base_stylesheet: &Sty
             if let Some(pc) = &parent_computed {
                 next_computed.font_size = pc.font_size;
                 next_computed.color = pc.color;
+                next_computed.visibility = pc.visibility;
                 next_text_computed.font_size = pc.font_size;
                 next_text_computed.color = pc.color;
             }
@@ -944,6 +945,13 @@ pub fn compute_styles(document: &mut crate::dom::Document, base_stylesheet: &Sty
                                     _ => {}
                                 }
                             }
+                            24 => if let crate::dom::StyleValue::Keyword(v) = val {
+                                next_computed.visibility = match &**v {
+                                    "hidden" => crate::dom::VisibilityKeyword::Hidden,
+                                    "collapse" => crate::dom::VisibilityKeyword::Collapse,
+                                    _ => crate::dom::VisibilityKeyword::Visible,
+                                };
+                            },
                             25 => if let crate::dom::StyleValue::Keyword(v) = val {
                                 next_computed.align_items = match &**v {
                                     "flex-end" | "end" => crate::dom::AlignItemsKeyword::FlexEnd,
@@ -1008,7 +1016,10 @@ pub fn compute_styles(document: &mut crate::dom::Document, base_stylesheet: &Sty
             match node_mut {
                 crate::dom::Node::Element(data) => {
                     if data.computed != next_computed {
-                        if data.computed.font_size != next_computed.font_size || data.computed.color != next_computed.color {
+                        if data.computed.font_size != next_computed.font_size
+                            || data.computed.color != next_computed.color
+                            || data.computed.visibility != next_computed.visibility
+                        {
                             next_inheritable_changed = true;
                         }
                         data.computed = next_computed.clone();

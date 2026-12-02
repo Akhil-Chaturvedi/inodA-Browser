@@ -58,8 +58,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,240,256 | 5.951 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,097,930 | 3.908 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,259,712 | 5.969 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,242,606 | 4.046 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
@@ -68,6 +68,10 @@ html5gum builder in task 1.2 trimmed the rlib, and the inertness guard added bac
 512 exe / 7,742 rlib bytes. The task-1.26 ResourceLoader v2 (async trait,
 discovery/scheduler state, stored-resource storage, and the shell's file loader)
 added 24,576 exe (0.40%) and 74,060 rlib (1.84%) bytes over the inertness-fix rows.
+The task 1.4-1.6 events/input batch (events.rs event state, the phased dispatcher and
+listener registries, the focus model with the `visibility` computed field, and the
+shell's input wiring) added 19,456 exe (0.31%) and 144,676 rlib (3.53%) bytes over the
+task-1.26 rows.
 The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in

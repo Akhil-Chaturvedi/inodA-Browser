@@ -4,6 +4,7 @@
 //! - `console.log`, `console.warn`, `console.error` (print to stdout)
 //! - `document.getElementById`, `document.querySelector` (return native `NodeHandle` objects)
 //! - `document.createElement`, `document.appendChild` (mutate the arena DOM)
+//! - `document.activeElement` (focused element or null; the task-1.6 focus model)
 //! - `element.addEventListener` / `document.addEventListener` (listener registries with `{capture, once, passive}` options; invoked by the event dispatch below)
 //! - `element.removeEventListener` / `document.removeEventListener` (exact type + callback + capture match)
 //! - `setTimeout`, `setInterval` (cooperative timer queue via `pump()`)
@@ -102,6 +103,42 @@ impl std::error::Error for JsEngineError {}
 
 fn js_try<T>(r: rquickjs::Result<T>, ctx: &'static str) -> Result<T, JsEngineError> {
     r.map_err(|e| JsEngineError::WebApiInit(format!("{ctx}: {e:?}")))
+}
+
+/// Builds a `NodeHandle` for an arbitrary arena node, bumping its
+/// `js_handles` count (paired with a FinalizationRegistry callback by
+/// `_wrapNode`). The arena's generational check rejects freed/stale ids;
+/// non-nodes and absent ids return None. Shared by the dispatch force-wrap
+/// path (`_nodeFromKeyRaw`) and the `activeElement` getter.
+fn take_handle(doc: &mut Document, node_id: NodeId) -> Option<NodeHandle> {
+    let live = match doc.nodes.get_mut(node_id) {
+        Some(crate::dom::Node::Element(d)) => {
+            d.js_handles += 1;
+            true
+        }
+        Some(crate::dom::Node::Text(d)) => {
+            d.js_handles += 1;
+            true
+        }
+        Some(crate::dom::Node::Comment(d)) => {
+            d.js_handles += 1;
+            true
+        }
+        Some(crate::dom::Node::Doctype(d)) => {
+            d.js_handles += 1;
+            true
+        }
+        Some(crate::dom::Node::Root(d)) => {
+            d.js_handles += 1;
+            true
+        }
+        None => false,
+    };
+    if live {
+        Some(NodeHandle::from_node_id(node_id))
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -937,34 +974,7 @@ impl JsEngine {
                     move |idx: u32, generation: u64| -> Option<NodeHandle> {
                         let node_id = NodeId::from_raw_parts(idx as usize, generation);
                         let mut doc = doc_ref.borrow_mut();
-                        let live = match doc.nodes.get_mut(node_id) {
-                            Some(crate::dom::Node::Element(d)) => {
-                                d.js_handles += 1;
-                                true
-                            }
-                            Some(crate::dom::Node::Text(d)) => {
-                                d.js_handles += 1;
-                                true
-                            }
-                            Some(crate::dom::Node::Comment(d)) => {
-                                d.js_handles += 1;
-                                true
-                            }
-                            Some(crate::dom::Node::Doctype(d)) => {
-                                d.js_handles += 1;
-                                true
-                            }
-                            Some(crate::dom::Node::Root(d)) => {
-                                d.js_handles += 1;
-                                true
-                            }
-                            None => false,
-                        };
-                        if live {
-                            Some(NodeHandle::from_node_id(node_id))
-                        } else {
-                            None
-                        }
+                        take_handle(&mut doc, node_id)
                     }
                 }),
                 "Function _nodeFromKeyRaw",
@@ -972,6 +982,26 @@ impl JsEngine {
             js_try(
                 document_obj.set("_nodeFromKeyRaw", node_from_key_func),
                 "document _nodeFromKeyRaw",
+            )?;
+
+            // _activeElementRaw: backs the document.activeElement getter
+            // (task 1.6 focus model). Returns null when nothing is focused
+            // (browsers report body there; the body getter is plan 5.15).
+            let active_element_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> Option<NodeHandle> {
+                        let mut doc = doc_ref.borrow_mut();
+                        let active = doc.active_element;
+                        let active = active?;
+                        take_handle(&mut doc, active)
+                    }
+                }),
+                "Function _activeElementRaw",
+            )?;
+            js_try(
+                document_obj.set("_activeElementRaw", active_element_func),
+                "document _activeElementRaw",
             )?;
             js_try(globals.set("document", document_obj), "globals document")?;
 
@@ -1073,6 +1103,16 @@ impl JsEngine {
                             }
                         );
                     };
+
+                    // document.activeElement (task 1.6 focus model): the focused
+                    // element wrapper, or null when nothing is focused (browsers
+                    // return body there; the body getter is plan task 5.15).
+                    // Element focus()/blur() bindings are plan task 5.2.
+                    Object.defineProperty(document, "activeElement", {
+                        get() {
+                            return document._wrapNode(document._activeElementRaw());
+                        }
+                    });
 
                     document._dispatchEvent = function(descriptor) {
                         let target = document._forceWrapNode(descriptor.target);
@@ -1859,5 +1899,34 @@ mod tests {
         let result = engine.dispatch_event(Event::new("s2", p_id)).expect("dispatch s2");
         assert!(result.propagation_stopped);
         assert_eq!(read_global(&engine, "__log"), "pT1,pT2");
+    }
+
+    #[test]
+    fn active_element_exposes_focused_wrapper_or_null() {
+        let doc = crate::html::parse_html("<body><a id=\"link\" href=\"#\">x</a></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__active = 'unset';\
+                 function __probe() {\
+                    var active = document.activeElement;\
+                    globalThis.__active = active === null ? 'null' : String(active === document.getElementById('link'));\
+                 }",
+            )
+            .expect("register probe");
+
+        // Nothing focused: null (browsers return body; the body getter is 5.15).
+        engine.execute_script("__probe();").expect("probe");
+        assert_eq!(read_global(&engine, "__active"), "null");
+
+        // Focused engine-side via the focus model: the same wrapper identity
+        // the page's getElementById returns (canonical _wrapNode cache).
+        {
+            let mut doc = engine.document.borrow_mut();
+            let link = *doc.id_map.get("link").expect("link id");
+            doc.focus_node(link);
+        }
+        engine.execute_script("__probe();").expect("probe");
+        assert_eq!(read_global(&engine, "__active"), "true");
     }
 }

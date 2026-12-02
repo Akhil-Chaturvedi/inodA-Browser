@@ -4,7 +4,8 @@
 //! - `console.log`, `console.warn`, `console.error` (print to stdout)
 //! - `document.getElementById`, `document.querySelector` (return native `NodeHandle` objects)
 //! - `document.createElement`, `document.appendChild` (mutate the arena DOM)
-//! - `element.addEventListener` / `document.addEventListener` (flat registries; invoked by the event dispatch below)
+//! - `element.addEventListener` / `document.addEventListener` (listener registries with `{capture, once, passive}` options; invoked by the event dispatch below)
+//! - `element.removeEventListener` / `document.removeEventListener` (exact type + callback + capture match)
 //! - `setTimeout`, `setInterval` (cooperative timer queue via `pump()`)
 //!
 //! DOM handles are exposed to JavaScript as native `NodeHandle` class instances
@@ -24,19 +25,27 @@
 //! the handle count. Detached nodes are cleared from the arena by the batched
 //! `collect_garbage()` sweep.
 //!
-//! **Event dispatch (task 1.4):** the engine owns the event state
-//! (`events::Event`); `JsEngine::dispatch_event` hands it to the JS-side
-//! `_triggerEvent` polyfill, which builds the spec-shaped event object
-//! listeners see (`type`, `target`, `currentTarget`, `key`, `code`,
-//! `keyCode`, `ctrlKey`/`altKey`/`shiftKey`/`metaKey`, `defaultPrevented`,
-//! `stopPropagation()`, `preventDefault()`). The dispatch target is
-//! force-wrapped (`_wrapNode` via `_nodeFromKeyRaw`) so `event.target` is
-//! valid even when the page never touched the node. The walk is flat
-//! target-then-document; listener-set flags are returned as
-//! [`DispatchResult`]. Capture/bubble phases, listener options
-//! (`capture`/`once`/`passive`), and `removeEventListener` land with task
-//! 1.5; keyboard events reach JS with 1.10 (the engine-side keyboard
-//! constructor lives in `events::Event::keyboard` for task 1.6).
+//! **Event dispatch (tasks 1.4-1.5):** the engine owns the event state
+//! (`events::Event`) and computes the propagation path once per dispatch
+//! (`Document::propagation_path`, target -> root over O(1) parent pointers);
+//! `JsEngine::dispatch_event` hands both to the JS-side `_dispatchEvent`
+//! polyfill, which builds the spec-shaped event object listeners see
+//! (`type`, `target`, `currentTarget`, `key`, `code`, `keyCode`,
+//! `ctrlKey`/`altKey`/`shiftKey`/`metaKey`, `defaultPrevented`,
+//! `stopPropagation()`, `preventDefault()`) and walks capture (root ->
+//! target), target, and bubble (target -> root) phases. At the target,
+//! capture and non-capture listeners fire in registration order; elsewhere
+//! the capture flag filters. Document-level listeners fire at the arena-root
+//! endpoint per their capture flag. The dispatch target is force-wrapped
+//! (`_wrapNode` via `_nodeFromKeyRaw`) so `event.target` is valid even when
+//! the page never touched the node; path nodes without a wrapper-cache entry
+//! are skipped. Each node's listeners are invoked over a snapshot of the
+//! live list (mid-dispatch additions and removals affect only later
+//! dispatches); `once` entries auto-remove; `stopPropagation` skips
+//! remaining nodes and phases (`stopImmediatePropagation` is out of scope);
+//! the flags read back as [`DispatchResult`]. Keyboard events reach JS with
+//! 1.10 (the engine-side keyboard constructor lives in
+//! `events::Event::keyboard` for task 1.6).
 //!
 //! **Design decision — `Rc<RefCell<Document>>`:** The Document is held behind
 //! `Rc<RefCell<Document>>` rather than `Arc<Mutex<Document>>` because QuickJS is
@@ -237,23 +246,30 @@ impl JsEngine {
         }
     }
 
-    /// Event-shaped dispatch entry: hands the [`Event`] to the JS-side
-    /// dispatcher, which fires target-level listeners and then document-level
-    /// listeners (flat walk; capture/bubble phases arrive with task 1.5).
+    /// Event-shaped dispatch entry: computes the propagation path engine-side
+    /// (`Document::propagation_path`, target -> root over O(1) parent
+    /// pointers) and hands the [`Event`] plus the path to the JS-side phased
+    /// dispatcher, which walks capture (root -> target), target, and bubble
+    /// (target -> root) phases.
     ///
     /// The dispatch target is force-wrapped (`_wrapNode`) at dispatch start so
     /// ancestor listeners always read a valid `event.target` even when the
-    /// page never touched that node. The polyfill returns its
-    /// `default_prevented` / `propagation_stopped` flags and both are
-    /// surfaced here. Failures are returned so the host can log or ignore
+    /// page never touched that node; path nodes without a wrapper-cache entry
+    /// are skipped (no listeners can exist on unwrapped nodes). The polyfill
+    /// returns its `default_prevented` / `propagation_stopped` flags and both
+    /// are surfaced here. Failures are returned so the host can log or ignore
     /// them; they are non-fatal for the engine.
     pub fn dispatch_event(&self, event: crate::events::Event) -> Result<DispatchResult, JsEngineError> {
+        let path = {
+            let doc = self.document.borrow();
+            doc.propagation_path(event.target)
+        };
         self.last_start_time.set(Some(Instant::now()));
         let res = self.context.with(|ctx| -> Result<DispatchResult, JsEngineError> {
             let globals = ctx.globals();
             let doc_obj = js_try(globals.get::<_, rquickjs::Object>("document"), "document")?;
             let dispatch_func =
-                js_try(doc_obj.get::<_, rquickjs::Function>("_triggerEvent"), "_triggerEvent")?;
+                js_try(doc_obj.get::<_, rquickjs::Function>("_dispatchEvent"), "_dispatchEvent")?;
 
             let descriptor = js_try(rquickjs::Object::new(ctx.clone()), "event descriptor")?;
             js_try(descriptor.set("type", event.event_type.clone()), "event type")?;
@@ -262,6 +278,15 @@ impl JsEngine {
             js_try(key_pair.set(0, idx as u64), "event key idx")?;
             js_try(key_pair.set(1, generation), "event key gen")?;
             js_try(descriptor.set("target", key_pair), "event target")?;
+            let path_arr = js_try(rquickjs::Array::new(ctx.clone()), "event path array")?;
+            for (position, node_id) in path.iter().enumerate() {
+                let (idx, generation) = node_id.into_raw_parts();
+                let pair = js_try(rquickjs::Array::new(ctx.clone()), "path key pair")?;
+                js_try(pair.set(0, idx as u64), "path idx")?;
+                js_try(pair.set(1, generation), "path gen")?;
+                js_try(path_arr.set(position, pair), "path entry")?;
+            }
+            js_try(descriptor.set("path", path_arr), "event path")?;
             match &event.key {
                 Some(key) => {
                     let key_obj = js_try(rquickjs::Object::new(ctx.clone()), "event key object")?;
@@ -950,12 +975,14 @@ impl JsEngine {
             )?;
             js_try(globals.set("document", document_obj), "globals document")?;
 
-            // The dispatcher polyfill is event-shaped (task 1.4): the engine
-            // owns the Event state, _triggerEvent builds the spec-shaped event
-            // object listeners see, force-wraps the target, fires the flat
-            // target-then-document walk, and returns the listener-set flags for
-            // the engine to read back. Phased capture/bubble dispatch replaces
-            // this flat walk in task 1.5.
+            // The dispatcher polyfill is event-shaped (task 1.4) and phased
+            // (task 1.5): the engine owns the Event state and computes the
+            // propagation path once per dispatch; _dispatchEvent builds the
+            // spec-shaped event object listeners see, force-wraps the target,
+            // walks capture (root -> target) / target / bubble (target -> root)
+            // over the engine-provided path, and returns the listener-set flags
+            // for the engine to read back. Document-level listeners fire at the
+            // arena-root endpoint of the path, per their capture flag.
             let _: () = js_try(
                 ctx.eval(
                     r#"
@@ -1007,12 +1034,47 @@ impl JsEngine {
                     document.createElement = function(tag) {
                         return this._wrapNode(this._createElementRaw(tag));
                     };
-                    document.addEventListener = function(eventType, cb) {
+
+                    document._listenerOptions = function(options) {
+                        if (options === undefined || options === null) {
+                            return { capture: false, once: false, passive: false };
+                        }
+                        if (typeof options === "boolean") {
+                            return { capture: options, once: false, passive: false };
+                        }
+                        return {
+                            capture: options.capture === true,
+                            once: options.once === true,
+                            passive: options.passive === true,
+                        };
+                    };
+                    document._makeListener = function(options, cb) {
+                        let parsed = document._listenerOptions(options);
+                        return {
+                            callback: cb,
+                            capture: parsed.capture,
+                            once: parsed.once,
+                            passive: parsed.passive,
+                        };
+                    };
+                    document.addEventListener = function(eventType, cb, options) {
                         this.__listeners = this.__listeners || {};
                         this.__listeners[eventType] = this.__listeners[eventType] || [];
-                        this.__listeners[eventType].push(cb);
+                        this.__listeners[eventType].push(document._makeListener(options, cb));
                     };
-                    document._triggerEvent = function(descriptor) {
+                    document.removeEventListener = function(eventType, cb, capture) {
+                        if (!this.__listeners || !this.__listeners[eventType]) return;
+                        let wantCapture = (typeof capture === "boolean")
+                            ? capture
+                            : !!(capture && capture.capture === true);
+                        this.__listeners[eventType] = this.__listeners[eventType].filter(
+                            function(entry) {
+                                return !(entry.callback === cb && entry.capture === wantCapture);
+                            }
+                        );
+                    };
+
+                    document._dispatchEvent = function(descriptor) {
                         let target = document._forceWrapNode(descriptor.target);
                         if (!target) {
                             return { default_prevented: false, propagation_stopped: false };
@@ -1032,25 +1094,81 @@ impl JsEngine {
                             preventDefault: function() { this.defaultPrevented = true; },
                             stopPropagation: function() { this.__propagationStopped = true; },
                         };
-                        if (target.__listeners && target.__listeners[event.type]) {
-                            for (let cb of target.__listeners[event.type]) {
-                                event.currentTarget = target;
-                                cb(event);
+
+                        // path is target -> root (engine-computed); the root is
+                        // the document endpoint whose listener store lives on
+                        // the document object itself.
+                        let path = descriptor.path;
+                        let rootKeyPair = path[path.length - 1];
+                        let rootMapKey = BigInt(rootKeyPair[0]) | (BigInt(rootKeyPair[1]) << 32n);
+
+                        // Returns { store, node } for a path node: the listener
+                        // store plus the object bound as this/currentTarget
+                        // (the document object at the root endpoint, the cached
+                        // wrapper elsewhere). Path nodes without a wrapper-cache
+                        // entry are skipped: no listeners can exist on unwrapped
+                        // nodes. The target was force-wrapped above, so it is
+                        // never skipped.
+                        function listenerHolderFor(mapKey) {
+                            if (mapKey === rootMapKey) {
+                                return { store: document.__listeners, node: document };
+                            }
+                            let cachedRef = document.__nodeCache.get(mapKey);
+                            if (!cachedRef) return null;
+                            let wrapper = cachedRef.deref();
+                            if (!wrapper) return null;
+                            return { store: wrapper.__listeners, node: wrapper };
+                        }
+
+                        // Invokes one node's phase listeners over a snapshot of
+                        // the live list: additions and removals made during this
+                        // dispatch affect only later dispatches. At the target,
+                        // capture and non-capture listeners fire in registration
+                        // order; elsewhere the capture flag filters per phase.
+                        // once entries are removed from the live store when
+                        // reached. stopPropagation is observed between nodes and
+                        // phases by the walk below; the current node's remaining
+                        // listeners still run (stopImmediatePropagation is out
+                        // of scope).
+                        function invokeNode(pair, phase) {
+                            let mapKey = BigInt(pair[0]) | (BigInt(pair[1]) << 32n);
+                            let holder = listenerHolderFor(mapKey);
+                            if (!holder || !holder.store || !holder.store[event.type]) return;
+                            let snapshot = holder.store[event.type].slice();
+                            for (let entry of snapshot) {
+                                if (phase === "capture" && !entry.capture) continue;
+                                if (phase === "bubble" && entry.capture) continue;
+                                if (entry.once) {
+                                    let live = holder.store[event.type];
+                                    let at = live.indexOf(entry);
+                                    if (at !== -1) live.splice(at, 1);
+                                }
+                                event.currentTarget = holder.node;
+                                entry.callback.call(holder.node, event);
                             }
                         }
-                        if (event.__propagationStopped) {
-                            return { default_prevented: event.defaultPrevented, propagation_stopped: true };
+
+                        function done() {
+                            return {
+                                default_prevented: event.defaultPrevented,
+                                propagation_stopped: !!event.__propagationStopped,
+                            };
                         }
-                        if (document.__listeners && document.__listeners[event.type]) {
-                            for (let cb of document.__listeners[event.type]) {
-                                event.currentTarget = document;
-                                cb(event);
-                            }
+
+                        // Capture: root -> parent-of-target.
+                        for (let i = path.length - 1; i >= 1; i--) {
+                            invokeNode(path[i], "capture");
+                            if (event.__propagationStopped) return done();
                         }
-                        return {
-                            default_prevented: event.defaultPrevented,
-                            propagation_stopped: !!event.__propagationStopped,
-                        };
+                        // Target: all listeners in registration order.
+                        invokeNode(path[0], "target");
+                        if (event.__propagationStopped) return done();
+                        // Bubble: parent-of-target -> root (document endpoint).
+                        for (let i = 1; i < path.length; i++) {
+                            invokeNode(path[i], "bubble");
+                            if (event.__propagationStopped) return done();
+                        }
+                        return done();
                     };
                     "#,
                 ),
@@ -1065,10 +1183,21 @@ impl JsEngine {
                         Object.defineProperty(proto, "firstChild", { get() { return document._wrapNode(this._firstChildRaw()); } });
                         Object.defineProperty(proto, "nextSibling", { get() { return document._wrapNode(this._nextSiblingRaw()); } });
                         Object.defineProperty(proto, "tagName", { get() { return this._tagNameRaw(); } });
-                        proto.addEventListener = function(eventType, cb) {
+                        proto.addEventListener = function(eventType, cb, options) {
                             this.__listeners = this.__listeners || {};
                             this.__listeners[eventType] = this.__listeners[eventType] || [];
-                            this.__listeners[eventType].push(cb);
+                            this.__listeners[eventType].push(document._makeListener(options, cb));
+                        };
+                        proto.removeEventListener = function(eventType, cb, capture) {
+                            if (!this.__listeners || !this.__listeners[eventType]) return;
+                            let wantCapture = (typeof capture === "boolean")
+                                ? capture
+                                : !!(capture && capture.capture === true);
+                            this.__listeners[eventType] = this.__listeners[eventType].filter(
+                                function(entry) {
+                                    return !(entry.callback === cb && entry.capture === wantCapture);
+                                }
+                            );
                         };
                     })
                     "#,
@@ -1519,5 +1648,216 @@ mod tests {
         let result = engine.dispatch_event(Event::new("click", stale)).expect("dispatch");
         assert_eq!(result, DispatchResult::default());
         assert_eq!(read_global(&engine, "__ran"), "undefined");
+    }
+
+    #[test]
+    fn propagation_path_is_target_then_ancestors_to_root() {
+        // Engine-side path composition with no JS involved: O(1) parent
+        // pointer walks from the target to the arena root.
+        let doc = crate::html::parse_html("<body><div id=\"wrap\"><p id=\"deep\">x</p></div></body>");
+        let p_id = *doc.id_map.get("deep").expect("p id");
+        let path = doc.propagation_path(p_id);
+        assert_eq!(path.first().copied(), Some(p_id));
+        assert_eq!(path.last().copied(), Some(doc.root_id));
+
+        // The path is the exact parent chain: p -> div -> body -> html -> root.
+        let mut expected = Vec::new();
+        let mut current = Some(p_id);
+        while let Some(id) = current {
+            expected.push(id);
+            current = doc.parent_of(id);
+        }
+        assert_eq!(path, expected);
+        assert_eq!(path.len(), 5, "p, div, body, html, root");
+        let div_id = *doc.id_map.get("wrap").expect("div id");
+        assert_eq!(path[1], div_id);
+
+        // The root itself is a one-entry path ending at itself.
+        let root_path = doc.propagation_path(doc.root_id);
+        assert_eq!(root_path, vec![doc.root_id]);
+    }
+
+    #[test]
+    fn phased_dispatch_walks_capture_target_bubble_in_order() {
+        let doc = crate::html::parse_html("<body><div id=\"wrap\"><p id=\"deep\">x</p></div></body>");
+        let p_id = *doc.id_map.get("deep").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // Only div and p are wrapped (getElementById); body and html stay
+        // unwrapped, proving unwrapped path nodes neither break the walk nor
+        // need wrappers. The document endpoint uses document.__listeners.
+        engine
+            .execute_script(
+                "globalThis.__order = [];\
+                 function push(label) { return function(e) { globalThis.__order.push(label); }; }\
+                 document.addEventListener('go', push('docC'), { capture: true });\
+                 document.addEventListener('go', push('docB'));\
+                 var div = document.getElementById('wrap');\
+                 div.addEventListener('go', push('divC'), { capture: true });\
+                 div.addEventListener('go', push('divB'));\
+                 var p = document.getElementById('deep');\
+                 p.addEventListener('go', push('pC'), { capture: true });\
+                 p.addEventListener('go', push('pT1'));\
+                 p.addEventListener('go', push('pT2'));",
+            )
+            .expect("register listeners");
+
+        let result = engine
+            .dispatch_event(Event::new("go", p_id))
+            .expect("dispatch");
+        assert!(!result.default_prevented);
+        assert!(!result.propagation_stopped);
+        assert_eq!(
+            read_global(&engine, "__order"),
+            "docC,divC,pC,pT1,pT2,divB,docB"
+        );
+
+        // An ancestor listener always reads the (force-wrapped) target.
+        engine
+            .execute_script(
+                "globalThis.__tgt = 'unset';\
+                 document.addEventListener('probe', function(e) {\
+                    globalThis.__tgt = (e.target === p ? 'p-wrapper' : 'other') + '|' + e.target.tagName + '|' + String(e.currentTarget === document);\
+                 });",
+            )
+            .expect("register probe");
+        engine.dispatch_event(Event::new("probe", p_id)).expect("dispatch probe");
+        assert_eq!(read_global(&engine, "__tgt"), "p-wrapper|p|true");
+    }
+
+    #[test]
+    fn listener_options_capture_once_passive_and_exact_match_removal() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let p_id = *doc.id_map.get("x").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 var p = document.getElementById('x');\
+                 p.addEventListener('ping', function() { globalThis.__log.push('once'); }, { once: true });\
+                 p.addEventListener('ping', function() { globalThis.__log.push('stay'); });\
+                 document.addEventListener('ping', function() { globalThis.__log.push('docOnce'); }, { once: true });",
+            )
+            .expect("register listeners");
+
+        engine.dispatch_event(Event::new("ping", p_id)).expect("dispatch 1");
+        assert_eq!(read_global(&engine, "__log"), "once,stay,docOnce");
+        engine.dispatch_event(Event::new("ping", p_id)).expect("dispatch 2");
+        assert_eq!(read_global(&engine, "__log"), "once,stay,docOnce,stay");
+
+        // passive is accepted and stored (default-action machinery is later);
+        // a passive capture listener still runs in the capture phase.
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 p.addEventListener('act', function() { globalThis.__log.push('passive-bubble'); }, { passive: true });\
+                 document.addEventListener('act', function() { globalThis.__log.push('passive-capture'); }, { passive: true, capture: true });",
+            )
+            .expect("register passive listeners");
+        engine.dispatch_event(Event::new("act", p_id)).expect("dispatch act");
+        assert_eq!(read_global(&engine, "__log"), "passive-capture,passive-bubble");
+
+        // removeEventListener matches exactly on (type, callback, capture):
+        // a capture-registered callback survives a non-capture removal.
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 var cap = function() { globalThis.__log.push('cap'); };\
+                 var bub = function() { globalThis.__log.push('bub'); };\
+                 p.addEventListener('rm', cap, { capture: true });\
+                 p.addEventListener('rm', bub);\
+                 p.removeEventListener('rm', cap, false);\
+                 p.removeEventListener('rm', bub, { capture: false });",
+            )
+            .expect("register and partially remove");
+        engine.dispatch_event(Event::new("rm", p_id)).expect("dispatch rm 1");
+        assert_eq!(read_global(&engine, "__log"), "cap");
+
+        // Removing with the matching capture flag takes it out.
+        engine
+            .execute_script(
+                "p.removeEventListener('rm', cap, true);\
+                 globalThis.__log = [];",
+            )
+            .expect("remove capture listener");
+        engine.dispatch_event(Event::new("rm", p_id)).expect("dispatch rm 2");
+        assert_eq!(read_global(&engine, "__log"), "");
+    }
+
+    #[test]
+    fn mid_dispatch_additions_and_removals_affect_only_later_dispatches() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let p_id = *doc.id_map.get("x").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 var b = function() { globalThis.__log.push('B'); };\
+                 var c = function() { globalThis.__log.push('C'); };\
+                 document.addEventListener('m', function() {\
+                    globalThis.__log.push('A');\
+                    document.removeEventListener('m', b);\
+                    document.addEventListener('m', c);\
+                 });\
+                 document.addEventListener('m', b);",
+            )
+            .expect("register listeners");
+
+        // The per-node snapshot: A and B fire this dispatch, C does not.
+        engine.dispatch_event(Event::new("m", p_id)).expect("dispatch 1");
+        assert_eq!(read_global(&engine, "__log"), "A,B");
+
+        // Later dispatches see the removal and the addition.
+        engine.dispatch_event(Event::new("m", p_id)).expect("dispatch 2");
+        assert_eq!(read_global(&engine, "__log"), "A,B,A,C");
+    }
+
+    #[test]
+    fn stop_propagation_skips_remaining_nodes_but_not_current_node_listeners() {
+        let doc = crate::html::parse_html("<body><div id=\"wrap\"><p id=\"deep\">x</p></div></body>");
+        let p_id = *doc.id_map.get("deep").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 var div = document.getElementById('wrap');\
+                 var p = document.getElementById('deep');\
+                 document.addEventListener('s', function() { globalThis.__log.push('docC'); }, { capture: true });\
+                 div.addEventListener('s', function(e) {\
+                    globalThis.__log.push('divC1');\
+                    e.stopPropagation();\
+                 }, { capture: true });\
+                 div.addEventListener('s', function() { globalThis.__log.push('divC2'); }, { capture: true });\
+                 p.addEventListener('s', function() { globalThis.__log.push('pC'); }, { capture: true });\
+                 p.addEventListener('s', function() { globalThis.__log.push('pT'); });\
+                 div.addEventListener('s', function() { globalThis.__log.push('divB'); });\
+                 document.addEventListener('s', function() { globalThis.__log.push('docB'); });",
+            )
+            .expect("register listeners");
+
+        // The stopping capture listener on div: its same-node sibling capture
+        // listener still runs; the target phase and every bubble node do not.
+        let result = engine.dispatch_event(Event::new("s", p_id)).expect("dispatch");
+        assert!(result.propagation_stopped);
+        assert!(!result.default_prevented);
+        assert_eq!(read_global(&engine, "__log"), "docC,divC1,divC2");
+
+        // stopPropagation during the target phase: same-node listeners
+        // complete, then every remaining node (bubble) is skipped.
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 p.addEventListener('s2', function(e) {\
+                    globalThis.__log.push('pT1');\
+                    e.stopPropagation();\
+                 });\
+                 p.addEventListener('s2', function() { globalThis.__log.push('pT2'); });\
+                 div.addEventListener('s2', function() { globalThis.__log.push('divB'); });\
+                 document.addEventListener('s2', function() { globalThis.__log.push('docB'); });",
+            )
+            .expect("register s2 listeners");
+        let result = engine.dispatch_event(Event::new("s2", p_id)).expect("dispatch s2");
+        assert!(result.propagation_stopped);
+        assert_eq!(read_global(&engine, "__log"), "pT1,pT2");
     }
 }

@@ -1407,6 +1407,24 @@ impl Document {
             }
         }
     }
+    /// The propagation path for one dispatch: the target followed by its
+    /// ancestors via O(1) parent pointers, ending at the arena root.
+    ///
+    /// The root is the document endpoint of the path: document-level
+    /// listeners fire there, per phase and capture flag, in the task-1.5
+    /// phased dispatcher. Computed once per dispatch by the JS bridge and
+    /// handed to the polyfill; an invalid (freed) target yields a one-entry
+    /// path that the dispatcher's force-wrap rejects.
+    pub fn propagation_path(&self, target: NodeId) -> Vec<NodeId> {
+        let mut path = Vec::new();
+        let mut current = Some(target);
+        while let Some(id) = current {
+            path.push(id);
+            current = self.parent_of(id);
+        }
+        path
+    }
+
     pub fn hit_test(&self, px: f32, py: f32) -> Option<NodeId> {
         let root_taffy = match self.nodes.get(self.root_id) {
             Some(Node::Root(r)) => r.taffy_node?,

@@ -143,7 +143,7 @@ Embeds QuickJS via `rquickjs`. `JsEngine` holds `Document` behind `Rc<RefCell<Do
 
 Use `JsEngine::try_new(document) -> Result<JsEngine, JsEngineError>` so runtime/context/Web API registration failures return to the host instead of panicking. `execute_script` and `dispatch_event` return `Result` for evaluation and dispatch errors.
 
-Event dispatch (task 1.4): the engine owns event state as `events::Event` (`event_type`, `target`, optional `key`, `modifiers`, plus the `default_prevented` / `propagation_stopped` flags). `JsEngine::dispatch_event(event)` runs the JS-side walk and returns a `DispatchResult` with those flags; `JsEngine::dispatch_click(x, y)` is the pointer producer (hit-test, then a `click` event; a miss dispatches nothing). The walk is currently flat -- target listeners, then document listeners -- with capture/bubble phases and listener options deferred to task 1.5, and keyboard events reach JS in task 1.10. Listeners receive a spec-shaped event object (`type`, `target`, `currentTarget`, `key`, `code`, `keyCode`, `ctrlKey`/`altKey`/`shiftKey`/`metaKey`, `defaultPrevented`, `stopPropagation()`, `preventDefault()`); the dispatch target is force-wrapped so `event.target` is valid even for nodes the page never touched.
+Event dispatch (tasks 1.4-1.5): the engine owns event state as `events::Event` (`event_type`, `target`, optional `key`, `modifiers`, plus the `default_prevented` / `propagation_stopped` flags) and computes the propagation path once per dispatch (`Document::propagation_path`, target -> root). `JsEngine::dispatch_event(event)` runs the JS-side phased walk -- capture (root -> target), target, bubble (target -> root) -- and returns a `DispatchResult` with those flags; `JsEngine::dispatch_click(x, y)` is the pointer producer (hit-test, then a `click` event; a miss dispatches nothing). Keyboard events reach JS in task 1.10. Listeners receive a spec-shaped event object (`type`, `target`, `currentTarget`, `key`, `code`, `keyCode`, `ctrlKey`/`altKey`/`shiftKey`/`metaKey`, `defaultPrevented`, `stopPropagation()`, `preventDefault()`); the dispatch target is force-wrapped so `event.target` is valid even for nodes the page never touched. `addEventListener(type, cb, {capture, once, passive})` and `removeEventListener(type, cb, capture)` are exposed on elements and on `document`; document-level listeners fire at the arena-root endpoint per their capture flag; each node's listeners run over a snapshot of the live list, `once` auto-removes, and `stopPropagation` skips remaining nodes and phases.
 
 Exposed globals:
 - `console.log(msg)`, `console.warn(msg)`, `console.error(msg)` -- print to stdout
@@ -151,8 +151,10 @@ Exposed globals:
 - `document.querySelector(selector)` -- tag, class, and ID selectors only. Uses an $O(1)$ fast-path for exact `#id` selectors and falls back to an iterative traversal for class/tag queries. Returns a cached `NodeHandle` or null.
 - `document.createElement(tagName)` -- creates a detached element in the arena, returns a cached `NodeHandle`
 - `document.appendChild(parent, child)` -- appends child node, sets `document.dirty = true`
-- `document.addEventListener(event, callback)` -- registers a callback on the document
-- `element.addEventListener(event, callback)` -- registers a callback on a specific element
+- `document.addEventListener(event, callback, options)` -- registers a callback on the document (`{capture, once, passive}` options, all defaulting false)
+- `document.removeEventListener(event, callback, capture)` -- removes an exactly matching document callback
+- `element.addEventListener(event, callback, options)` -- registers a callback on a specific element
+- `element.removeEventListener(event, callback, capture)` -- removes an exactly matching element callback
 - `setTimeout(callback, delay)` -- registers a one-shot cooperative timer; returns a timer ID
 - `setInterval(callback, delay)` -- registers a repeating cooperative timer; returns a timer ID
 - `clearTimeout(id)`, `clearInterval(id)` -- cancels a pending timer by ID

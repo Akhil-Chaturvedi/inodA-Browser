@@ -24,7 +24,10 @@
 //! capacity and owned DOM allocations; selector/atom/allocator internals are
 //! explicitly outside that estimate. A private `Viewport` defaults to 240x320
 //! and changes only through the validating, dirty-marking setter used by the
-//! versioned `hal::HostHal` contract.
+//! versioned `hal::HostHal` contract. The document scroll offset (plan task
+//! 1.7) is private for the same reason and moves only through the clamping
+//! `scroll_by`/`scroll_to` accessors; it is a view transform and never marks
+//! the document dirty (horizontal scrolling is locked at 0 for v1).
 //!
 //! **Resource scheduling** (implementation-plan task 1.26): after parsing,
 //! `Document::discover_resources(&mut doc, loader)` walks the arena once and
@@ -124,6 +127,13 @@ pub struct Document {
     /// is focused (browsers report `body` there; the `body` getter is plan
     /// task 5.15). Managed by the task-1.6 focus model and `InputHal`.
     pub active_element: Option<NodeId>,
+    /// Document scroll offset in logical pixels (plan task 1.7). A view
+    /// transform, not content state: changing it never marks `Document::dirty`
+    /// (hosts re-present scrolls through a draw-only path). Horizontal
+    /// scrolling is locked at 0 for v1 (documented limitation); layout is
+    /// scroll-invariant. Access through `scroll_y`/`scroll_by`/`scroll_to`,
+    /// which clamp to `[0, max_scroll_y()]`.
+    scroll_y: f32,
     pub taffy_tree: taffy::TaffyTree<TextMeasureContext>,
     /// Next value to issue as a `ResourceId`; starts at 1, so 0 is never issued.
     next_resource_id: u64,
@@ -747,6 +757,7 @@ impl Default for Document {
             dirty: true,
             styles_dirty: true,
             active_element: None,
+            scroll_y: 0.0,
             taffy_tree: taffy::TaffyTree::new(),
             next_resource_id: 1,
             resources: std::collections::HashMap::new(),
@@ -773,8 +784,70 @@ impl Document {
         if self.viewport != viewport {
             self.viewport = viewport;
             self.dirty = true;
+            // Resize re-clamps the stored offset (plan task 1.7): against the
+            // currently retained layout here, and against the fresh layout
+            // again after the next pipeline run (`compute_layout`, which owns
+            // the only current content height). A grow-resize can only be
+            // finalized there because the retained layout predates the new
+            // viewport.
+            self.reclamp_scroll_y();
         }
         Ok(())
+    }
+
+    /// The current vertical scroll offset in logical pixels (plan task 1.7).
+    /// Horizontal scrolling is locked at 0 for v1 (documented limitation).
+    pub fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
+    /// Lowers the stored offset into the current scrollable range. Internal:
+    /// `set_viewport` applies it against the retained layout and the layout
+    /// pipeline applies it again against the fresh layout (the only source
+    /// of the current content height).
+    pub(crate) fn reclamp_scroll_y(&mut self) {
+        self.scroll_y = self.scroll_y.max(0.0).min(self.max_scroll_y());
+    }
+
+    /// The scrollable range: `max(0, layout-root height - viewport height)`,
+    /// read from the taffy root layout post-pipeline. Before the first layout
+    /// run (no root taffy node) there is nothing to scroll, so this is 0.
+    pub fn max_scroll_y(&self) -> f32 {
+        let root_taffy = match self.nodes.get(self.root_id) {
+            Some(Node::Root(root)) => root.taffy_node,
+            _ => None,
+        };
+        let Some(taffy_id) = root_taffy else {
+            return 0.0;
+        };
+        match self.taffy_tree.layout(taffy_id) {
+            Ok(layout) => (layout.size.height - self.viewport.height as f32).max(0.0),
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Scrolls by a delta in logical pixels (plan task 1.7): positive values
+    /// move the view toward the document bottom, negative toward the top,
+    /// matching the JS `scrollBy` direction. The stored offset is clamped to
+    /// `[0, max_scroll_y()]`; a clamped no-op changes nothing. This is a
+    /// view transform, not content state: it never marks `Document::dirty`
+    /// (hosts re-present scrolls through a draw-only path), and it dispatches
+    /// nothing (two-tier dispatch — the JS-visible scroll event is dispatched
+    /// by the `JsEngine` scroll entries).
+    pub fn scroll_by(&mut self, dy: f32) {
+        if !dy.is_finite() {
+            return;
+        }
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y());
+    }
+
+    /// Scrolls to an absolute offset in logical pixels (the JS `scrollTo`
+    /// semantic). Clamping matches `scroll_by`.
+    pub fn scroll_to(&mut self, y: f32) {
+        if !y.is_finite() {
+            return;
+        }
+        self.scroll_by(y - self.scroll_y);
     }
 
     /// Estimate document-owned DOM storage without platform APIs.

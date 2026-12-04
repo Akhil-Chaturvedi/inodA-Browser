@@ -14,8 +14,31 @@
 //! URLs only; anything it cannot resolve completes as a failure), and
 //! rendering waits for the stylesheet set to settle. Stylesheets are fetched
 //! but not yet applied (2.11 — only inline `<style>` applies, so pages still
-//! render as unstyled flow on white), scripts are fetched but not executed
-//! (1.9), and there is no scrolling (1.7).
+//! render as unstyled flow on white) and scripts are fetched but not
+//! executed (1.9).
+//!
+//! Task 1.7 wires document scrolling: the mouse wheel, PageUp/PageDown, and
+//! the Up/Down arrows funnel through `InputHal::scroll` with shell-computed
+//! deltas (positive delta = toward the document bottom, the engine's
+//! `scrollBy` direction; minifb's wheel reports positive toward the top, so
+//! its sign is negated; page scroll = viewport height, line scroll = a
+//! pinned 40 px step; key repeat is not emulated, so holding a key scrolls
+//! one step — the same documented limitation as Tab). Scrolling is a view
+//! transform, not content state: it never marks `Document::dirty` and is
+//! re-presented through a draw-only path — the shell retains the root taffy
+//! id from the last full render and repaints it with the `(0.0, -scroll_y)`
+//! translation — because re-running layout per tick would multiply scroll
+//! cost several-fold (measured on A-1/A-5, debug build: draw-only ~15 ms vs
+//! ~66-84 ms for the full set_viewport+layout+draw path). The full
+//! `render()` path stays for viewport changes and `rerender()` for content
+//! dirt; those paths refresh the retained taffy id, so staleness is
+//! impossible — layout only changes through them. A resize while scrolled
+//! keeps showing the same content region because every draw path renders
+//! the current scroll position. `--screenshot` gains an optional
+//! `--scroll-y <px>` offset (default 0, so committed goldens stay
+//! byte-identical); dumps stay view-independent. Without a script runtime
+//! (1.9), scrolling changes state and repaints but fires no JS scroll
+//! events — documented, not simulated (the same two-tier reality as 1.6).
 //!
 //! Task 1.6 wires the first live input path: keyboard events route through
 //! `InputHal::key` with a shell-side key-mapping table (minifb `Key` -> spec
@@ -78,6 +101,41 @@ const LOGICAL_H: usize = 320;
 const SCALE: usize = 2;
 const FPS_TARGET: usize = 60;
 const LOADING_FRAMES: usize = 120;
+
+/// Scroll step constants (plan task 1.7): one wheel notch and one line-scroll
+/// (arrow key) step move the document by the same pinned 40 px; PageUp/
+/// PageDown scroll by the viewport height. The pixels-per-notch constant is
+/// pinned here rather than derived from platform wheel deltas, which vary
+/// across platforms (minifb reports notches; the exact pixel cost per notch
+/// is a shell decision).
+const WHEEL_NOTCH_PX: f32 = 40.0;
+const LINE_STEP_PX: f32 = 40.0;
+
+/// Converts one minifb wheel event into an `InputHal::scroll` delta. minifb
+/// reports wheel deltas in notches with **positive = toward the document top**
+/// (the Windows convention), so the sign is negated into the engine's
+/// positive-toward-bottom (`scrollBy`) semantic.
+fn wheel_scroll_delta(wheel_y: f32) -> f32 {
+    -wheel_y * WHEEL_NOTCH_PX
+}
+
+/// Shell-computed scroll delta for the scroll keys (plan task 1.7):
+/// PageDown/PageUp page-scroll by the viewport height, Down/Up line-scroll by
+/// the pinned step. These are browser-standard keys that were previously
+/// inert. Other keys produce no scroll delta. The keys still go through
+/// `InputHal::key` as before (the engine-side keyboard event stays inert;
+/// two-tier dispatch); no focused-widget consumption exists until forms (5.x)
+/// make inputs editable, so there is no focus/scroll conflict to resolve in
+/// v1.
+fn key_scroll_delta(key: Key, viewport_height: f32) -> Option<f32> {
+    match key {
+        Key::PageDown => Some(viewport_height),
+        Key::PageUp => Some(-viewport_height),
+        Key::Down => Some(LINE_STEP_PX),
+        Key::Up => Some(-LINE_STEP_PX),
+        _ => None,
+    }
+}
 
 /// Keys the desktop shell maps to engine key events (task 1.6). Escape is
 /// deliberately absent: the window loop intercepts it for close and it never
@@ -485,7 +543,15 @@ fn render_page(path: &str) -> Result<Pixmap, String> {
 }
 
 fn render_page_at_viewport(path: &str, viewport: Viewport) -> Result<Pixmap, String> {
-    render_page_detailed_with_viewport(path, None, viewport, false).map(|(pixmap, _)| pixmap)
+    render_page_detailed_with_viewport(path, None, viewport, false, None).map(|(pixmap, _)| pixmap)
+}
+
+/// Headless render at an explicit scroll offset (the `--screenshot --scroll-y`
+/// knob, task 1.7). The offset goes through the engine's clamping `scroll_to`,
+/// so out-of-range values clamp to the document's real scrollable range.
+fn render_page_at_scroll(path: &str, viewport: Viewport, scroll_y: f32) -> Result<Pixmap, String> {
+    render_page_detailed_with_viewport(path, None, viewport, false, Some(scroll_y))
+        .map(|(pixmap, _)| pixmap)
 }
 
 fn render_page_detailed(
@@ -493,7 +559,7 @@ fn render_page_detailed(
     shared_fonts: Option<Rc<RefCell<FontSystem>>>,
     collect_memory: bool,
 ) -> Result<(Pixmap, PageRenderStats), String> {
-    render_page_detailed_with_viewport(path, shared_fonts, Viewport::default(), collect_memory)
+    render_page_detailed_with_viewport(path, shared_fonts, Viewport::default(), collect_memory, None)
 }
 
 fn render_page_detailed_with_viewport(
@@ -501,6 +567,7 @@ fn render_page_detailed_with_viewport(
     shared_fonts: Option<Rc<RefCell<FontSystem>>>,
     viewport: Viewport,
     collect_memory: bool,
+    scroll_y: Option<f32>,
 ) -> Result<(Pixmap, PageRenderStats), String> {
     let pipeline_started = Instant::now();
     let (document, load) = load_settled_document(path)?;
@@ -524,6 +591,9 @@ fn render_page_detailed_with_viewport(
         &mut font_system.borrow_mut(),
         &mut buffer_cache,
     );
+    if let Some(requested) = scroll_y {
+        doc.scroll_to(requested);
+    }
 
     let render_started = Instant::now();
     let mut backend = backend::SkiaBackend::new(
@@ -550,7 +620,7 @@ fn render_page_detailed_with_viewport(
         doc.root_id,
         root_taffy,
         0.0,
-        0.0,
+        -doc.scroll_y(),
         &buffer_cache,
     );
     let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
@@ -597,6 +667,14 @@ struct PageRenderState {
     document: Rc<RefCell<inoda_core::dom::Document>>,
     fonts: Rc<RefCell<FontSystem>>,
     buffers: HashMap<inoda_core::dom::NodeId, Buffer>,
+    /// The root taffy node of the last computed layout (task 1.7). The
+    /// draw-only scroll re-present (`represent`) draws from this retained
+    /// tree. Every path that can change layout — the initial render, the
+    /// resize `render()`, and the content-dirt `rerender()` (which shares
+    /// `render`) — refreshes it, so staleness is impossible: layout only
+    /// changes through those paths (the invariant that keeps the draw-only
+    /// scroll path correct; 2.x tasks must preserve it).
+    root_taffy: Option<taffy::NodeId>,
 }
 
 impl PageRenderState {
@@ -609,6 +687,7 @@ impl PageRenderState {
             document,
             fonts: Rc::new(RefCell::new(fonts::bundled_font_system())),
             buffers: HashMap::new(),
+            root_taffy: None,
         })
     }
 
@@ -623,6 +702,56 @@ impl PageRenderState {
             &mut self.fonts.borrow_mut(),
             &mut self.buffers,
         );
+        self.root_taffy = Some(root_taffy);
+        let mut backend = backend::SkiaBackend::new(
+            viewport.width,
+            viewport.height,
+            self.fonts.clone(),
+        );
+        backend.fill_rect(
+            0.0,
+            0.0,
+            viewport.width as f32,
+            viewport.height as f32,
+            inoda_core::render::Color {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+                a: 0xFF,
+            },
+        );
+        // Every draw path renders the current scroll position (task 1.7): a
+        // resize while scrolled must keep showing the same content region,
+        // not snap back to the top. Layout is scroll-invariant, so only the
+        // draw translation changes.
+        inoda_core::render::draw_layout_tree(
+            &mut backend,
+            &doc,
+            &doc.taffy_tree,
+            doc.root_id,
+            root_taffy,
+            0.0,
+            -doc.scroll_y(),
+            &self.buffers,
+        );
+        Ok(backend.pixmap)
+    }
+
+    /// Draw-only scroll re-present (task 1.7): scrolling is a view transform,
+    /// not content state, so the shell repaints it without re-running layout
+    /// (measured on A-1/A-5, debug build: ~15 ms draw-only vs ~66-84 ms for
+    /// the full set_viewport+layout+draw path per tick). Structurally the
+    /// mirror of `render()`'s draw section
+    /// minus `set_viewport` and `compute_layout`: a fresh backend, the white
+    /// base fill, and `draw_layout_tree` from the retained root taffy id with
+    /// the current scroll translation. The glyph viewport-band cull in the
+    /// backend needs no changes: glyph positions arrive already in view
+    /// space.
+    fn represent(&mut self, viewport: Viewport) -> Result<Pixmap, String> {
+        let root_taffy = self
+            .root_taffy
+            .ok_or_else(|| "scroll re-present before the first full render".to_string())?;
+        let doc = self.document.borrow();
         let mut backend = backend::SkiaBackend::new(
             viewport.width,
             viewport.height,
@@ -647,7 +776,7 @@ impl PageRenderState {
             doc.root_id,
             root_taffy,
             0.0,
-            0.0,
+            -doc.scroll_y(),
             &self.buffers,
         );
         Ok(backend.pixmap)
@@ -658,7 +787,9 @@ impl PageRenderState {
     /// a full re-run is acceptable at corpus scale -- draw-only optimization
     /// is deferred until tasks 2.4/2.5 make focus visually meaningful) and
     /// clears the flag. The resize path shares this method so both routes
-    /// leave the dirty flag clean.
+    /// leave the dirty flag clean. Scrolling never sets `dirty` — it takes
+    /// the `represent` path above instead (a view transform is not content
+    /// state; `dirty` stays reserved for resize/focus/2.4+).
     fn rerender(&mut self, viewport: Viewport) -> Result<Pixmap, String> {
         {
             let mut doc = self.document.borrow_mut();
@@ -978,17 +1109,35 @@ fn run_window(mut screen: Screen) {
                 // limitation; the OS shell owns repeat later); modifiers are
                 // composed from polled keys at event time. Mouse clicks use
                 // press-edge detection, coordinates converted from window
-                // pixels to the logical space by the blit scale. Pointer-move
-                // tracking is out of scope. Esc is intercepted by the window
-                // loop above and never reaches the engine.
+                // pixels to the logical space by the blit scale (view
+                // coordinates; the engine entry translates by the scroll
+                // offset internally). Pointer-move tracking is out of scope.
+                // Esc is intercepted by the window loop above and never
+                // reaches the engine.
                 let modifiers = poll_modifiers(&window);
+                let scroll_before = state.document.borrow().scroll_y();
                 for mapped in MAPPED_KEYS {
                     if window.is_key_pressed(*mapped, KeyRepeat::No) {
                         if let Some(key_data) = map_key(*mapped, modifiers.shift) {
                             let mut doc = state.document.borrow_mut();
                             InputHal::key(&mut *doc, key_data, modifiers);
                         }
+                        // Scroll keys always scroll (task 1.7); the
+                        // engine-side keyboard event above stays inert
+                        // (two-tier dispatch).
+                        if let Some(delta) = key_scroll_delta(*mapped, viewport.height as f32) {
+                            let mut doc = state.document.borrow_mut();
+                            InputHal::scroll(&mut *doc, delta);
+                        }
                     }
+                }
+                // Mouse wheel (task 1.7): minifb's positive wheel delta means
+                // toward the document top (Windows convention), negated into
+                // the engine's positive-toward-bottom semantic by
+                // `wheel_scroll_delta`.
+                if let Some((_, wheel_y)) = window.get_scroll_wheel() {
+                    let mut doc = state.document.borrow_mut();
+                    InputHal::scroll(&mut *doc, wheel_scroll_delta(wheel_y));
                 }
                 let mouse_down = window.get_mouse_down(MouseButton::Left);
                 if mouse_down && !prev_mouse_down {
@@ -1006,6 +1155,15 @@ fn run_window(mut screen: Screen) {
                 }
                 prev_mouse_down = mouse_down;
 
+                // Scroll re-present (task 1.7): a view transform never marks
+                // `Document::dirty`, so a changed offset repaints through the
+                // draw-only path (a full layout per tick would multiply scroll
+                // cost several-fold on the tall fixtures -- measured ~15 ms
+                // draw-only vs ~66-84 ms full render per tick, debug build).
+                // A frame whose content also changed takes the full dirty
+                // pipeline below, which renders at the current scroll anyway.
+                let scrolled = state.document.borrow().scroll_y() != scroll_before;
+
                 // Dirty-driven re-render: focus state changes mark the
                 // document dirty (no focus ring painting yet -- 2.4/2.5).
                 if state.document.borrow().dirty {
@@ -1015,6 +1173,14 @@ fn run_window(mut screen: Screen) {
                             page_dirty = true;
                         }
                         Err(error) => eprintln!("input re-render failed: {error}"),
+                    }
+                } else if scrolled {
+                    match state.represent(*viewport) {
+                        Ok(rendered) => {
+                            *pixmap = rendered;
+                            page_dirty = true;
+                        }
+                        Err(error) => eprintln!("scroll re-present failed: {error}"),
                     }
                 }
 
@@ -1057,6 +1223,7 @@ fn main() {
     // Usage: inoda-desktop [<file>]
     //        inoda-desktop --render-test <png>
     //        inoda-desktop --screenshot <file.html> <out.png>   (task 0.10, headless)
+    //        inoda-desktop --screenshot <file.html> <out.png> --scroll-y <px> (task 1.7)
     //        inoda-desktop --dump-dom <file.html>               (task 0.7)
     //        inoda-desktop --dump-styles <file.html>            (task 0.8)
     //        inoda-desktop --dump-layout <file.html>            (task 0.9)
@@ -1172,6 +1339,27 @@ fn main() {
             }
         };
     }
+    if args.len() == 5 && args[0] == "--screenshot" && args[3] == "--scroll-y" {
+        // Task 1.7: capture a scrolled view. The offset clamps to the
+        // document's real scrollable range (engine `scroll_to`), and the
+        // default-0 form above keeps committed goldens byte-identical.
+        let scroll_y = match args[4].parse::<f32>() {
+            Ok(scroll_y) => scroll_y,
+            Err(_) => {
+                eprintln!("inoda-desktop: invalid --scroll-y value {:?}", args[4]);
+                std::process::exit(2);
+            }
+        };
+        return match render_page_at_scroll(&args[1], Viewport::default(), scroll_y)
+            .and_then(|pixmap| save_screenshot(&pixmap, &args[2]))
+        {
+            Ok(()) => println!("wrote {}", args[2]),
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
     if args.len() == 3 && args[0] == "--viewport" {
         let viewport = match parse_viewport(&args[1]) {
             Ok(viewport) => viewport,
@@ -1188,7 +1376,7 @@ fn main() {
         [] => Screen::Skeleton,
         [file] => load_page_screen(file, Viewport::default()),
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> | --viewport <WxH> [--screenshot] <file.html> [<out.png>] | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> [--scroll-y <px>] | --viewport <WxH> [--screenshot] <file.html> [<out.png>] | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };
@@ -1282,5 +1470,161 @@ mod input_tests {
         assert!(!modifiers.meta);
         let modifiers = compose_modifiers(false, true, false, true);
         assert!(modifiers.alt && modifiers.meta && !modifiers.ctrl && !modifiers.shift);
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::{key_scroll_delta, render_page_at_scroll, wheel_scroll_delta, PageRenderState};
+    use inoda_core::hal::{InputHal, Viewport};
+    use minifb::Key;
+
+    /// A tall document (well over 1000 px of content at 240x320). Written to
+    /// a per-test temp file because the shell pipeline loads from paths.
+    fn write_scroll_fixture(tag: &str) -> std::path::PathBuf {
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!(
+                "<p>Paragraph {} of the scroll fixture. Lorem ipsum dolor sit amet, \
+                 consectetur adipiscing elit, sed do eiusmod tempor incididunt.</p>",
+                i + 1
+            ));
+        }
+        let html = format!("<html><body>{body}</body></html>");
+        let path = std::env::temp_dir().join(format!("inoda-scroll-{tag}.html"));
+        std::fs::write(&path, html).expect("write scroll fixture");
+        path
+    }
+
+    #[test]
+    fn wheel_delta_negates_the_minifb_top_positive_convention() {
+        // One notch toward the top (+1 in minifb) becomes a negative engine
+        // delta (toward the top in the engine's scrollBy semantic is
+        // negative); one notch down negates to positive.
+        assert_eq!(wheel_scroll_delta(1.0), -40.0);
+        assert_eq!(wheel_scroll_delta(-1.0), 40.0);
+        assert_eq!(wheel_scroll_delta(0.0), 0.0);
+    }
+
+    #[test]
+    fn key_delta_maps_scroll_keys_by_page_and_line_only() {
+        let viewport = Viewport::default();
+        let height = viewport.height as f32;
+        assert_eq!(key_scroll_delta(Key::PageDown, height), Some(height));
+        assert_eq!(key_scroll_delta(Key::PageUp, height), Some(-height));
+        assert_eq!(key_scroll_delta(Key::Down, height), Some(40.0));
+        assert_eq!(key_scroll_delta(Key::Up, height), Some(-40.0));
+        // Non-scroll keys produce no delta (they still map to key events).
+        assert_eq!(key_scroll_delta(Key::Space, height), None);
+        assert_eq!(key_scroll_delta(Key::A, height), None);
+        assert_eq!(key_scroll_delta(Key::Home, height), None);
+        assert_eq!(key_scroll_delta(Key::End, height), None);
+    }
+
+    #[test]
+    fn draw_only_represent_is_pixel_identical_to_full_render_at_offset() {
+        let path = write_scroll_fixture("equivalence");
+        let viewport = Viewport::default();
+        let mut state =
+            PageRenderState::load(path.to_str().expect("utf8 path")).expect("load fixture");
+        let initial = state.render(viewport).expect("initial render");
+
+        // Scroll through the real input entry; the full path re-renders at
+        // the new offset, the draw-only path re-presents the retained tree.
+        InputHal::scroll(&mut *state.document.borrow_mut(), 400.0);
+        let full = state.render(viewport).expect("full render at 400");
+        let draw_only = state.represent(viewport).expect("draw-only re-present");
+        assert_eq!(
+            full.data(),
+            draw_only.data(),
+            "the draw-only re-present must be pixel-identical to a full render \
+             at the same offset (catches stale-layout bugs)"
+        );
+        assert_ne!(
+            initial.data(),
+            full.data(),
+            "scrolling 400 px must actually move the content"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scroll_offset_translates_the_captured_view_by_the_px_amount() {
+        let path = write_scroll_fixture("translate");
+        let viewport = Viewport::default();
+        let at_0 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 0.0)
+            .expect("render at scroll 0");
+        let at_200 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 200.0)
+            .expect("render at scroll 200");
+        let at_400 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 400.0)
+            .expect("render at scroll 400");
+
+        let width = at_400.width() as usize;
+        let height = at_400.height() as usize;
+        assert_eq!((width, height), (viewport.width as usize, viewport.height as usize));
+        // The 240x320 viewport cannot overlap a 400 px shift in one hop, so
+        // the 400 px displacement is verified through a 200 px bridge: view
+        // row y at scroll s shows document row y + s, so a capture at s+shift
+        // must equal the capture at s moved up by `shift` rows wherever the
+        // two document windows overlap (shift < viewport height).
+        //
+        // The first `TOP_EDGE_BAND` rows are excluded: cosmic-text's glyph
+        // placement truncates the baseline y ("hinting in Y axis"), so ink
+        // from glyphs whose baseline sits just above the viewport top snaps
+        // by up to one pixel differently at different scroll offsets. Below
+        // that band the row equivalence is exact.
+        const TOP_EDGE_BAND: usize = 24;
+        let data = [(0.0, at_0), (200.0, at_200), (400.0, at_400)];
+        for ((s_low, low), (s_high, high)) in data.iter().zip(data.iter().skip(1)) {
+            let shift = (s_high - s_low) as usize;
+            let low_data = low.data();
+            let high_data = high.data();
+            for y in TOP_EDGE_BAND..height - shift {
+                let high_row = &high_data[y * width * 4..(y + 1) * width * 4];
+                let low_row = &low_data[(y + shift) * width * 4..(y + shift + 1) * width * 4];
+                assert_eq!(
+                    high_row, low_row,
+                    "row {y} at scroll {s_high} must equal row y+{shift} at scroll {s_low}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scroll_offset_clamps_to_the_document_range() {
+        let path = write_scroll_fixture("clamp");
+        let viewport = Viewport::default();
+        // The knob routes through the engine's clamping scroll_to, so an
+        // overflowing offset lands on max_scroll_y.
+        let mut state =
+            PageRenderState::load(path.to_str().expect("utf8 path")).expect("load");
+        state.render(viewport).expect("render");
+        {
+            let mut doc = state.document.borrow_mut();
+            doc.scroll_to(1.0e9);
+            let max = doc.max_scroll_y();
+            assert_eq!(doc.scroll_y(), max, "overflow clamps to max_scroll_y");
+            assert!(max > 0.0, "the fixture must be scrollable");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn retained_layout_stays_usable_across_represent_and_rerender() {
+        // The draw-only re-present reuses the retained buffer cache; this
+        // pins that represent() leaves the retained layout usable for a
+        // subsequent full render (the invariant both paths rely on).
+        let path = write_scroll_fixture("retained");
+        let viewport = Viewport::default();
+        let mut state =
+            PageRenderState::load(path.to_str().expect("utf8 path")).expect("load");
+        let initial = state.render(viewport).expect("initial render");
+        InputHal::scroll(&mut *state.document.borrow_mut(), 100.0);
+        let represented = state.represent(viewport).expect("represent");
+        let rerendered = state.rerender(viewport).expect("rerender after represent");
+        assert_eq!(rerendered.data(), represented.data());
+        assert_ne!(initial.data(), represented.data());
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -58,8 +58,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,259,712 | 5.969 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,242,606 | 4.046 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,266,368 | 5.977 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,304,636 | 4.105 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
@@ -72,6 +72,12 @@ The task 1.4-1.6 events/input batch (events.rs event state, the phased dispatche
 listener registries, the focus model with the `visibility` computed field, and the
 shell's input wiring) added 19,456 exe (0.31%) and 144,676 rlib (3.53%) bytes over the
 task-1.26 rows.
+Task 1.7 (scroll state, render translation plumbing, the scroll JS natives and
+polyfill, and the shell's scroll wiring) added 6,656 exe (0.11%) and 62,030 rlib
+(1.46%) bytes over the task-1.6 rows. A like-for-like engine-only rebuild (clean
+HEAD worktree vs this tree, same toolchain) measures the engine rlib delta at
++32,302 bytes (+0.76%); the remainder of the row delta is rebuild drift since the
+task-1.6 measurement, not this task.
 The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in

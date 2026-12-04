@@ -9,12 +9,15 @@
 //! `InputHal` (task 1.6) is the versioned host input contract, implemented by
 //! `Document` in the same pattern as `HostHal`. Until a script runtime
 //! attaches to the pipeline (task 1.9), the input entries produce engine-side
-//! state only (focus, traversal); JS listener invocation happens exclusively
-//! through `JsEngine` dispatch entries, so it simply does not occur from this
-//! path (documented two-tier dispatch reality, not simulated). The
-//! entry-point shape (key/pointer/focus/scroll) is kept compatible with the
-//! T9 keypad vocabulary the OS shell will map later (see `.brain/re/`
-//! SYNTHESIS 3.1 and the 1.29 spatial-navigation design).
+//! state only (focus, traversal, scroll offset); JS listener invocation
+//! happens exclusively through `JsEngine` dispatch entries, so it simply does
+//! not occur from this path (documented two-tier dispatch reality, not
+//! simulated). The entry-point shape (key/pointer/focus/scroll) is kept
+//! compatible with the T9 keypad vocabulary the OS shell will map later (see
+//! `.brain/re/` SYNTHESIS 3.1 and the 1.29 spatial-navigation design).
+//! Since task 1.7, `scroll(delta)` moves the document scroll offset (a view
+//! transform: no dirty, no JS events) and `pointer` receives view
+//! coordinates and translates them internally before `hit_test`.
 
 pub const HOST_HAL_API_VERSION: u32 = 1;
 
@@ -95,13 +98,16 @@ pub trait InputHal {
     /// 1.19 -- they update engine state only and mark nothing dirty.
     fn key(&mut self, key: crate::events::KeyData, modifiers: crate::events::Modifiers);
 
-    /// Delivers one pointer click in logical pixels. Sits directly on the
-    /// existing `Document::hit_test(px, py) -> Option<NodeId>` contract:
-    /// `None` (no element hit) means no event and no state change; a hit
-    /// resolves the focus target (self + ancestors, nearest focusable) and
-    /// focuses it, or blurs when no focusable ancestor exists. Pointer
-    /// interaction beyond click semantics extends when a plan task adds it
-    /// (hit-testing refinement is 2.16; activation is 1.19).
+    /// Delivers one pointer click in **view coordinates** (logical pixels):
+    /// the entry adds the current scroll offset to `y` internally before the
+    /// absolute-document-coordinate `hit_test` (plan task 1.7 convention —
+    /// callers never translate). Sits directly on the existing
+    /// `Document::hit_test(px, py) -> Option<NodeId>` contract: `None` (no
+    /// element hit) means no event and no state change; a hit resolves the
+    /// focus target (self + ancestors, nearest focusable) and focuses it, or
+    /// blurs when no focusable ancestor exists. Pointer interaction beyond
+    /// click semantics extends when a plan task adds it (hit-testing
+    /// refinement is 2.16; activation is 1.19).
     fn pointer(&mut self, x: f32, y: f32, modifiers: crate::events::Modifiers);
 
     /// Programmatically focuses an element; invalid or freed ids (arena
@@ -111,9 +117,14 @@ pub trait InputHal {
     /// Clears focus.
     fn blur(&mut self);
 
-    /// Scroll request in logical pixels. Contract-only in task 1.6: the
-    /// engine scroll behavior (offset, clamping, render translation) is
-    /// task 1.7, so the value is accepted and unhandled there.
+    /// Scroll request in logical pixels (plan task 1.7): routes to
+    /// `Document::scroll_by`, so positive deltas move the view toward the
+    /// document bottom and negative toward the top (the JS `scrollBy`
+    /// direction); the offset clamps to `[0, max_scroll_y()]` and a clamped
+    /// no-op changes nothing. Hosts translate their own scroll sources
+    /// (wheel orientation, page/line steps) into this semantic before the
+    /// call. Never marks `Document::dirty` — scrolling is a view transform;
+    /// it dispatches no JS events (two-tier dispatch).
     fn scroll(&mut self, delta: f32);
 }
 
@@ -129,7 +140,12 @@ impl InputHal for crate::dom::Document {
     }
 
     fn pointer(&mut self, x: f32, y: f32, _modifiers: crate::events::Modifiers) {
-        let hit = self.hit_test(x, y);
+        // View -> document coordinate translation (plan task 1.7): hit_test
+        // operates on absolute document coordinates, input arrives in view
+        // coordinates, and the entry points translate internally so callers
+        // never do. Render translation is the mirror image (-scroll_y inside
+        // the draw walk); the two must never be conflated.
+        let hit = self.hit_test(x, y + self.scroll_y());
         match hit.map(|node| self.focus_target_for_hit(node)) {
             Some(Some(target)) => self.focus_node(target),
             Some(None) => self.blur(),
@@ -145,8 +161,8 @@ impl InputHal for crate::dom::Document {
         crate::dom::Document::blur(self)
     }
 
-    fn scroll(&mut self, _delta: f32) {
-        // Accepted but unhandled: engine scrolling is plan task 1.7.
+    fn scroll(&mut self, delta: f32) {
+        self.scroll_by(delta);
     }
 }
 
@@ -516,11 +532,160 @@ mod tests {
         let mut document = focus_test_document();
         styled(&mut document);
         assert_eq!(InputHal::api_version(&document), super::INPUT_HAL_API_VERSION);
-        // The scroll entry is contract-only in this task (1.7 owns behavior):
-        // accepted, marks nothing dirty, touches no state.
+        // Pre-layout there is no scrollable range, so the scroll entry is a
+        // clamped no-op here: it touches no focus state and marks nothing
+        // dirty (scrolling is a view transform, not content state).
         document.dirty = false;
         InputHal::scroll(&mut document, 42.0);
         assert_eq!(document.active_element, None);
+        assert_eq!(document.scroll_y(), 0.0);
         assert!(!document.dirty);
+    }
+
+    // ---- Scrolling v1 (plan task 1.7); pure Document-level ----
+
+    /// A tall document: a 500 px spacer, a focusable anchor, then a long
+    /// paragraph so the content exceeds the 240x320 viewport. (The spacer
+    /// carries text because empty elements collapse to zero-height boxes in
+    /// the current layout.)
+    fn scroll_test_document() -> Document {
+        let mut words = String::new();
+        for _ in 0..200 {
+            words.push_str("lorem ipsum ");
+        }
+        html::parse_html(&format!(
+            "<body><div style=\"height:500px\">spacer</div>\
+             <a id=\"link\" href=\"#\">link</a>\
+             <p>{words}</p></body>"
+        ))
+    }
+
+    fn scroll_layout(document: &mut Document, width: f32, height: f32) {
+        let stylesheet = document.stylesheet.clone();
+        css::compute_styles(document, &stylesheet);
+        let mut fonts = FontSystem::new();
+        let mut buffers = HashMap::new();
+        layout::compute_layout(document, width, height, &mut fonts, &mut buffers);
+    }
+
+    #[test]
+    fn scroll_clamps_at_both_ends_and_fresh_documents_start_at_zero() {
+        let mut document = scroll_test_document();
+        assert_eq!(document.scroll_y(), 0.0, "fresh Document starts at 0");
+        scroll_layout(&mut document, 240.0, 320.0);
+
+        let max = document.max_scroll_y();
+        assert!(max > 0.0, "the fixture is taller than the viewport");
+
+        document.scroll_by(1.0e9);
+        assert_eq!(document.scroll_y(), max, "bottom clamp");
+
+        document.scroll_by(-1.0e9);
+        assert_eq!(document.scroll_y(), 0.0, "top clamp");
+
+        document.scroll_to(50.0);
+        assert_eq!(document.scroll_y(), 50.0, "absolute scroll_to");
+        document.scroll_to(-10.0);
+        assert_eq!(document.scroll_y(), 0.0, "scroll_to clamps at the top");
+        document.scroll_to(max + 10.0);
+        assert_eq!(document.scroll_y(), max, "scroll_to clamps at the bottom");
+
+        // Non-finite requests are ignored (defensive; no panic, no change).
+        document.scroll_to(f32::NAN);
+        assert_eq!(document.scroll_y(), max);
+    }
+
+    #[test]
+    fn scroll_is_a_view_transform_and_never_marks_dirty() {
+        let mut document = scroll_test_document();
+        scroll_layout(&mut document, 240.0, 320.0);
+        document.dirty = false;
+
+        document.scroll_by(120.0);
+        assert_eq!(document.scroll_y(), 120.0);
+        assert!(!document.dirty, "scroll must not mark the document dirty");
+
+        document.scroll_by(-30.0);
+        assert_eq!(document.scroll_y(), 90.0);
+        assert!(!document.dirty);
+
+        // An in-range scroll_to that lands on the current offset is a no-op.
+        document.scroll_to(90.0);
+        assert_eq!(document.scroll_y(), 90.0);
+        assert!(!document.dirty);
+    }
+
+    #[test]
+    fn viewport_resize_reclamps_the_stored_offset() {
+        let mut document = scroll_test_document();
+        scroll_layout(&mut document, 240.0, 320.0);
+        document.scroll_to(1.0e9);
+        assert_eq!(document.scroll_y(), document.max_scroll_y());
+
+        // Grow the viewport: the retained (pre-resize) layout proves the
+        // stored offset out of range for the taller viewport already, so
+        // set_viewport clamps it; the fresh layout agrees here.
+        crate::hal::HostHal::set_viewport(&mut document, 240, 640).expect("viewport");
+        assert!(
+            document.scroll_y() <= document.max_scroll_y(),
+            "set_viewport must clamp against the retained layout"
+        );
+
+        // A width grow reflows the text shorter than the pre-resize layout
+        // could know: the pre-clamp cannot finalize this (the retained
+        // layout's max is larger than the fresh one), so the post-pipeline
+        // clamp in compute_layout must lower the offset.
+        let mut reflow = scroll_test_document();
+        scroll_layout(&mut reflow, 240.0, 320.0);
+        reflow.scroll_to(1.0e9);
+        let narrow_max = reflow.scroll_y();
+        crate::hal::HostHal::set_viewport(&mut reflow, 960, 320).expect("viewport");
+        assert_eq!(reflow.scroll_y(), narrow_max, "pre-clamp uses the retained layout");
+        scroll_layout(&mut reflow, 960.0, 320.0);
+        assert!(
+            reflow.scroll_y() < narrow_max,
+            "the fresh (wider, shorter) layout must finalize the clamp"
+        );
+        assert_eq!(reflow.scroll_y(), reflow.max_scroll_y());
+    }
+
+    #[test]
+    fn input_hal_scroll_routes_to_scroll_by() {
+        let mut document = scroll_test_document();
+        scroll_layout(&mut document, 240.0, 320.0);
+        let max = document.max_scroll_y();
+        document.dirty = false;
+
+        InputHal::scroll(&mut document, 100.0);
+        assert_eq!(document.scroll_y(), 100.0);
+        InputHal::scroll(&mut document, -40.0);
+        assert_eq!(document.scroll_y(), 60.0);
+        InputHal::scroll(&mut document, 1.0e9);
+        assert_eq!(document.scroll_y(), max);
+        assert!(!document.dirty, "scroll must not mark the document dirty");
+    }
+
+    #[test]
+    fn input_hal_pointer_translates_view_coordinates_by_scroll() {
+        let mut document = scroll_test_document();
+        scroll_layout(&mut document, 240.0, 320.0);
+
+        // The anchor sits directly below the 500 px spacer. At scroll 400,
+        // view y=110 points at absolute y=510 -- inside the anchor. Without
+        // the internal translation, view (5, 110) would land in the spacer
+        // (absolute y=110) and blur instead of focusing.
+        document.scroll_to(400.0);
+        assert!(document.hit_test(5.0, 510.0).is_some(), "absolute probe hits the anchor");
+        InputHal::pointer(&mut document, 5.0, 110.0, Modifiers::default());
+        assert_eq!(
+            document.active_element,
+            Some(id_of(&document, "link")),
+            "pointer at view coordinates must hit the element under the cursor"
+        );
+
+        // A view point over the spacer (no focusable ancestor) blurs, proving
+        // the translation also moves misses into the scrolled-away region.
+        InputHal::pointer(&mut document, 5.0, 10.0, Modifiers::default());
+        assert_eq!(document.active_element, None);
     }
 }

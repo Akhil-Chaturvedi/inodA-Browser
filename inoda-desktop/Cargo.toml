@@ -7,6 +7,10 @@ edition = "2021"
 minifb = "0.29"
 tiny-skia = { version = "0.12", features = ["png-format"] }
 cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash"] }
+# The shell retains a taffy::NodeId from the last full layout for the
+# draw-only scroll re-present (task 1.7); the engine API surfaces taffy
+# types, so the host names the same crate version.
+taffy = "0.15.1"
 inoda-core = { path = "../inoda-core" }
 
 [target.'cfg(windows)'.dependencies]

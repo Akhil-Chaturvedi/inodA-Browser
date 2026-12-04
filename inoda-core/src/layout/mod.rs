@@ -35,6 +35,10 @@
 //! `<img>` elements use intrinsic sizing from HTML `width`/`height` attributes
 //! and Taffy's `aspect_ratio` property.
 //!
+//! After the solver, the pipeline re-clamps the document's scroll offset
+//! (plan task 1.7) against the fresh layout — the only place the current
+//! content height exists; scrolling itself never invalidates layout.
+//!
 //! Supported dimension units: px, %, vw, vh, em, rem, auto.
 //! `rem` resolves against `Document.root_font_size`; `em` resolves against the
 //! element's own `font_size`. Supported display modes: flex, grid, block, none.
@@ -279,6 +283,15 @@ pub fn compute_layout_with_timings(
     );
 
     let shaping_ms = shaping_started.elapsed().as_secs_f64() * 1000.0;
+
+    // Post-pipeline scroll re-clamp (plan task 1.7): the layout that matches
+    // the current viewport is the only source of the current content height,
+    // so the pipeline is where a resize's out-of-range offset is finalized
+    // (`set_viewport` pre-clamps against the retained layout; a grow-resize
+    // can only be resolved here). Scrolling itself is layout-invariant — this
+    // only lowers an offset the fresh layout proves out of range.
+    document.reclamp_scroll_y();
+
     (
         root_taffy_node,
         LayoutTimings {

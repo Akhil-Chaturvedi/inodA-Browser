@@ -453,6 +453,7 @@ dependencies = [
  "cosmic-text",
  "inoda-core",
  "minifb",
+ "taffy",
  "tiny-skia",
  "windows-sys",
 ]

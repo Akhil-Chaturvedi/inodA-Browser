@@ -262,6 +262,20 @@ The engine supports `position: static` (default), `position: relative`, and `pos
 
 **Containing block:** Taffy resolves an absolute child against its nearest positioned ancestor. The renderer and layout dump therefore maintain a containing-block origin stack: an ordinary child adds its parent's absolute origin, while an absolute child adds the nearest positioned ancestor's absolute origin (falling back to the root when no ancestor is positioned). This prevents an unpositioned intermediate element from translating an absolutely positioned descendant.
 
+## Scrolling (view transform, plan task 1.7)
+
+`Document` holds the document scroll offset (`scroll_y`, horizontal locked at 0 for v1 — a documented limitation). Scrolling is a **view transform, not content state**: `scroll_by`/`scroll_to` clamp to `[0, max_scroll_y()]` (`max(0, layout-root height - viewport height)` read from the taffy root layout post-pipeline) and never mark `Document::dirty` — `dirty` stays reserved for resize/focus/content changes. Layout is scroll-invariant.
+
+**Render translation:** every draw path calls `draw_layout_tree` with `(0.0, -scroll_y)` — the initial render, the resize re-render, the content-dirt re-render, and the host's scroll re-present all render the current scroll position (a resize while scrolled keeps showing the same content region). The translation applies to the entire walk including absolutely-positioned children (they resolve against the root-offset base, so they scroll with the document); layout is unaffected. Glyph positions reach backends already in view space, so backend culling needs no changes.
+
+**Pointer coordinate convention:** `hit_test` operates on absolute document coordinates, but input arrives in view coordinates. The entry points translate internally — `InputHal::pointer(x, y)` adds `scroll_y` to `y` before `hit_test` and `JsEngine::dispatch_click(x, y)` does the same against its document reference — so callers always pass view coordinates. Render translation is the mirror image (`-scroll_y` inside the draw walk); the two must never be conflated.
+
+**Resize re-clamping:** `set_viewport` re-clamps the stored offset against the currently retained layout; `compute_layout` re-clamps again against the fresh layout, which is the only source of the current content height (a grow-resize can only be finalized there).
+
+**Host re-present:** the desktop shell retains the root taffy id from the last full render and repaints scrolls through a draw-only path (fresh backend + white base fill + `draw_layout_tree` from the retained layout with the translation) because re-running layout per tick would cost a full pipeline pass on tall fixtures. Layout staleness is impossible because layout only changes through `render()`/`rerender()`, which refresh the retained id.
+
+**Two-tier scroll event:** `Document::scroll_by` dispatches nothing (no runtime reference — the 1.6 entanglement rule). The JS-visible `scroll` event is dispatched by the `JsEngine` scroll wrappers: after `scrollTo`/`scrollBy` change the offset, the wrapper dispatches a non-cancelable `Event { type: "scroll", target: arena root }` through the standard dispatcher (document listeners fire at the root endpoint); clamped no-ops fire nothing, per change with no coalescing (a 1.9-era concern). Without a runtime attached to the pipeline, engine-side scrolling (`InputHal::scroll`) changes state and repaints but fires no JS events — documented, not simulated.
+
 ## Text measurement
 
 The text render loop calls `buffer.layout_runs()` and invokes `draw_glyphs` once per `LayoutRun`, passing `run.glyphs` (a `&[LayoutGlyph]` slice borrowed directly from the buffer) and `run.line_y` as the vertical offset. `draw_layout_tree` does not pass the `FontSystem` to the `RendererBackend` trait. This architectural decoupling ensures that hosts employing hardware-accelerated GPU rasterization (e.g. wgpu atlas rendering) are not forced to maintain a dependency on the CPU-side `cosmic_text::FontSystem` that shaped the layout. No intermediate `Vec` is allocated during the render pass.

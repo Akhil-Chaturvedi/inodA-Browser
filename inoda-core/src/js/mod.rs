@@ -5,6 +5,7 @@
 //! - `document.getElementById`, `document.querySelector` (return native `NodeHandle` objects)
 //! - `document.createElement`, `document.appendChild` (mutate the arena DOM)
 //! - `document.activeElement` (focused element or null; the task-1.6 focus model)
+//! - `scrollY` (getter property), `scrollTo(x, y)`, `scrollBy(x, y)` (document scroll state; the scroll event dispatches through the standard path on change; plan task 1.7)
 //! - `element.addEventListener` / `document.addEventListener` (listener registries with `{capture, once, passive}` options; invoked by the event dispatch below)
 //! - `element.removeEventListener` / `document.removeEventListener` (exact type + callback + capture match)
 //! - `setTimeout`, `setInterval` (cooperative timer queue via `pump()`)
@@ -47,6 +48,16 @@
 //! the flags read back as [`DispatchResult`]. Keyboard events reach JS with
 //! 1.10 (the engine-side keyboard constructor lives in
 //! `events::Event::keyboard` for task 1.6).
+//!
+//! **Scrolling (plan task 1.7):** `scrollY` is a getter property over the
+//! `_scrollYRaw` native, and `scrollTo(x, y)`/`scrollBy(x, y)` are globals
+//! over the `_scrollToRaw`/`_scrollByRaw` natives (x ignored — horizontal
+//! scrolling is locked at 0 for v1). The natives are state-only and report
+//! whether the offset changed; the JS wrappers dispatch a non-cancelable
+//! `scroll` event through `document._dispatchEvent` with the arena root as
+//! target only on change (clamped no-ops fire nothing; no coalescing in v1).
+//! Engine-side scrolling (`InputHal::scroll`) dispatches no JS events — the
+//! documented two-tier split; the tiers merge when a runtime attaches (1.9).
 //!
 //! **Design decision — `Rc<RefCell<Document>>`:** The Document is held behind
 //! `Rc<RefCell<Document>>` rather than `Arc<Mutex<Document>>` because QuickJS is
@@ -1003,6 +1014,75 @@ impl JsEngine {
                 document_obj.set("_activeElementRaw", active_element_func),
                 "document _activeElementRaw",
             )?;
+
+            // Scroll natives (plan task 1.7): state-only bridges over the
+            // Document scroll offset. _scrollToRaw/_scrollByRaw return whether
+            // the offset actually changed (the JS wrappers dispatch the
+            // scroll event only on change; clamped no-ops fire nothing).
+            // _documentRootRaw hands out the arena-root handle so the JS
+            // wrapper can dispatch through the standard _dispatchEvent path
+            // with target = arena root (document endpoint).
+            let scroll_y_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> f32 {
+                        let doc = doc_ref.borrow();
+                        doc.scroll_y()
+                    }
+                }),
+                "Function _scrollYRaw",
+            )?;
+            js_try(
+                document_obj.set("_scrollYRaw", scroll_y_func),
+                "document _scrollYRaw",
+            )?;
+            let scroll_to_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move |y: f32| -> bool {
+                        let mut doc = doc_ref.borrow_mut();
+                        let before = doc.scroll_y();
+                        doc.scroll_to(y);
+                        doc.scroll_y() != before
+                    }
+                }),
+                "Function _scrollToRaw",
+            )?;
+            js_try(
+                document_obj.set("_scrollToRaw", scroll_to_func),
+                "document _scrollToRaw",
+            )?;
+            let scroll_by_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move |dy: f32| -> bool {
+                        let mut doc = doc_ref.borrow_mut();
+                        let before = doc.scroll_y();
+                        doc.scroll_by(dy);
+                        doc.scroll_y() != before
+                    }
+                }),
+                "Function _scrollByRaw",
+            )?;
+            js_try(
+                document_obj.set("_scrollByRaw", scroll_by_func),
+                "document _scrollByRaw",
+            )?;
+            let document_root_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> Option<NodeHandle> {
+                        let mut doc = doc_ref.borrow_mut();
+                        let root = doc.root_id;
+                        take_handle(&mut doc, root)
+                    }
+                }),
+                "Function _documentRootRaw",
+            )?;
+            js_try(
+                document_obj.set("_documentRootRaw", document_root_func),
+                "document _documentRootRaw",
+            )?;
             js_try(globals.set("document", document_obj), "globals document")?;
 
             // The dispatcher polyfill is event-shaped (task 1.4) and phased
@@ -1113,6 +1193,42 @@ impl JsEngine {
                             return document._wrapNode(document._activeElementRaw());
                         }
                     });
+
+                    // Scrolling (plan task 1.7): globals over the document
+                    // scroll state. scrollTo/scrollBy take (x, y); x is ignored
+                    // (horizontal scrolling is locked at 0 for v1, a documented
+                    // limitation) and non-finite y is a no-op. The scroll event
+                    // dispatches through the standard dispatcher with the arena
+                    // root as target (the document endpoint), only when the
+                    // offset actually changed -- clamped no-ops fire nothing,
+                    // per-change with no coalescing (documented; coalescing is
+                    // a 1.9-era concern). The event is not cancelable: the
+                    // dispatcher flags are ignored, so preventDefault has no
+                    // effect on it. Without a script runtime attached to the
+                    // pipeline, engine-side scrolling fires no JS events
+                    // (two-tier dispatch reality).
+                    globalThis.scrollTo = function(x, y) {
+                        if (document._scrollToRaw(Number(y))) document._dispatchScrollEvent();
+                    };
+                    globalThis.scrollBy = function(x, y) {
+                        if (document._scrollByRaw(Number(y))) document._dispatchScrollEvent();
+                    };
+                    // window re-homes these bindings at plan task 1.8.
+                    Object.defineProperty(globalThis, "scrollY", {
+                        get() { return document._scrollYRaw(); }
+                    });
+                    document._dispatchScrollEvent = function() {
+                        let root = document._documentRootRaw();
+                        if (!root) return;
+                        let keyPair = root.__nodeKey;
+                        document._dispatchEvent({
+                            type: "scroll",
+                            target: keyPair,
+                            path: [keyPair],
+                            key: null,
+                            modifiers: { ctrl: false, alt: false, shift: false, meta: false },
+                        });
+                    };
 
                     document._dispatchEvent = function(descriptor) {
                         let target = document._forceWrapNode(descriptor.target);
@@ -1631,6 +1747,140 @@ mod tests {
         let result = engine.dispatch_click(10000.0, 10000.0).expect("dispatch miss");
         assert_eq!(result, DispatchResult::default());
         assert_eq!(read_global(&engine, "__docTarget"), "p");
+    }
+
+    // ---- Scrolling bindings (plan task 1.7) ----
+
+    /// A tall document (its spacer carries text; empty elements collapse in
+    /// the current layout), styled and laid out before the engine takes it.
+    fn scroll_engine() -> JsEngine {
+        let mut doc = crate::html::parse_html(
+            "<html><body><div style=\"height:500px\">spacer</div></body></html>",
+        );
+        let stylesheet = doc.stylesheet.clone();
+        crate::css::compute_styles(&mut doc, &stylesheet);
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        crate::layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+        JsEngine::try_new(doc).expect("try_new")
+    }
+
+    #[test]
+    fn scroll_y_is_a_getter_property_over_document_state() {
+        let engine = scroll_engine();
+
+        // scrollY reads the live document state.
+        assert_eq!(read_global(&engine, "scrollY"), "0");
+        {
+            let mut doc = engine.document.borrow_mut();
+            doc.scroll_by(120.0);
+        }
+        assert_eq!(read_global(&engine, "scrollY"), "120");
+
+        // It is a getter property (spec-shaped), not a plain data field: the
+        // descriptor exposes a getter and no setter, and assigning (strict
+        // mode throws, sloppy mode ignores) never overwrites the live state.
+        engine
+            .execute_script(
+                "let d = Object.getOwnPropertyDescriptor(globalThis, 'scrollY');\
+                 globalThis.__shape = String(typeof d.get) + '|' + String(d.set === undefined);\
+                 try { globalThis.scrollY = 5; } catch (e) {}",
+            )
+            .expect("descriptor probe");
+        assert_eq!(read_global(&engine, "__shape"), "function|true");
+        assert_eq!(read_global(&engine, "scrollY"), "120");
+    }
+
+    #[test]
+    fn scroll_to_and_scroll_by_clamp_like_the_document_state() {
+        let engine = scroll_engine();
+        let max = {
+            let doc = engine.document.borrow();
+            doc.max_scroll_y()
+        };
+        assert!(max > 0.0, "the fixture must be scrollable");
+
+        engine.execute_script("scrollTo(99, 100.0);").expect("scrollTo");
+        assert_eq!(read_global(&engine, "scrollY"), "100");
+        engine.execute_script("scrollBy(7, -30.0);").expect("scrollBy");
+        assert_eq!(read_global(&engine, "scrollY"), "70");
+
+        // Overshoot clamps at both ends.
+        engine.execute_script("scrollTo(0, 1e9);").expect("scrollTo bottom");
+        assert_eq!(read_global(&engine, "scrollY"), format!("{max}"));
+        engine.execute_script("scrollBy(0, -1e9);").expect("scrollBy top");
+        assert_eq!(read_global(&engine, "scrollY"), "0");
+
+        // x is ignored (horizontal locked at 0 for v1).
+        engine.execute_script("scrollTo(500, 10.0);").expect("scrollTo with x");
+        assert_eq!(read_global(&engine, "scrollY"), "10");
+    }
+
+    #[test]
+    fn scroll_event_reaches_document_listeners_on_change_only() {
+        let engine = scroll_engine();
+
+        engine
+            .execute_script(
+                "globalThis.__fires = 0;\
+                 globalThis.__last = '';\
+                 document.addEventListener('scroll', function(e) {\
+                    globalThis.__fires += 1;\
+                    globalThis.__last = e.type + '|' + String(e.target === \
+                        document._wrapNode(document._documentRootRaw())) + '|'\
+                        + String(e.currentTarget === document) + '|'\
+                        + String(e.defaultPrevented === false);\
+                 });",
+            )
+            .expect("register listener");
+
+        // An in-range change fires exactly one event per call (no coalescing).
+        engine.execute_script("scrollBy(0, 40.0);").expect("scrollBy");
+        assert_eq!(read_global(&engine, "__fires"), "1");
+        assert_eq!(
+            read_global(&engine, "__last"),
+            "scroll|true|true|true",
+            "type | target is the arena-root wrapper | currentTarget is document | not default-prevented"
+        );
+
+        // A clamp that changes the offset is still a change (40 -> 0): fires.
+        engine.execute_script("scrollBy(0, -100.0);").expect("clamped scrollBy");
+        assert_eq!(read_global(&engine, "__fires"), "2");
+
+        // Clamped no-ops (already at the top, or already at the bottom) and
+        // non-finite requests fire nothing.
+        engine.execute_script("scrollBy(0, -100.0);").expect("no-op at top");
+        engine.execute_script("scrollTo(0, 1e9);").expect("clamp to bottom");
+        assert_eq!(read_global(&engine, "__fires"), "3");
+        engine.execute_script("scrollTo(0, 1e9);").expect("same-value scrollTo");
+        engine.execute_script("scrollTo(0, undefined);").expect("non-finite y");
+        engine.execute_script("scrollBy(0, 1e9);").expect("no-op at bottom");
+        assert_eq!(read_global(&engine, "__fires"), "3");
+    }
+
+    #[test]
+    fn scroll_event_is_not_cancelable() {
+        let engine = scroll_engine();
+
+        engine
+            .execute_script(
+                "globalThis.__prevented = 'unset';\
+                 document.addEventListener('scroll', function(e) {\
+                    e.preventDefault();\
+                    globalThis.__prevented = String(e.defaultPrevented);\
+                 });",
+            )
+            .expect("register listener");
+        engine.execute_script("scrollBy(0, 10.0);").expect("scrollBy");
+        // The listener observes its own preventDefault flag (the polyfill's
+        // event object), but the scroll offset still moved: preventDefault
+        // has no effect on the scroll event.
+        assert_eq!(read_global(&engine, "__prevented"), "true");
+        let scroll_y = {
+            let doc = engine.document.borrow();
+            doc.scroll_y()
+        };
+        assert_eq!(scroll_y, 10.0);
     }
 
     #[test]

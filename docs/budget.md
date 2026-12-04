@@ -58,8 +58,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,266,368 | 5.977 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,304,636 | 4.105 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,270,976 | 5.980 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,386,766 | 4.184 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
@@ -78,6 +78,16 @@ polyfill, and the shell's scroll wiring) added 6,656 exe (0.11%) and 62,030 rlib
 HEAD worktree vs this tree, same toolchain) measures the engine rlib delta at
 +32,302 bytes (+0.76%); the remainder of the row delta is rebuild drift since the
 task-1.6 measurement, not this task.
+Task 1.8 (the `window` object: the alias polyfill, window-level listener
+registries, the super-root dispatch endpoints, `dispatch_window_event`, the
+`location`/viewport/`devicePixelRatio` natives and polyfill, the
+`NavigationHal` contract, and the `Document::url`/`device_pixel_ratio` state)
+added 4,608 exe (0.07%) and 82,130 rlib (1.91%) bytes over the task-1.7 rows.
+The rlib row delta is the raw row delta without a like-for-like refinement
+this time: the second clean-target rebuild the task-1.7 protocol used did not
+fit on the build disk, so rebuild drift since the task-1.7 measurement is not
+separated out; the exe delta (0.07%) bounds the real code addition at the
+sub-0.1% scale the window surface implies.
 The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in

@@ -6,6 +6,21 @@
 //! `StorageHal` is the separate versioned typed-session storage contract;
 //! Phase 0 does not prescribe serialization or persistence.
 //!
+//! `NavigationHal` (task 1.8) is the versioned host navigation contract,
+//! implemented by the host in the `StorageHal` pattern (not by `Document`):
+//! `reload()` re-loads the current document and `assign(url)` loads `url`.
+//! The engine holds it behind `Option<Rc<RefCell<dyn NavigationHal>>>` on
+//! `JsEngine` (`set_navigation`; the task-1.9a `attach` takes it as a
+//! parameter and installs it before boot scripts run) so script-facing
+//! navigation state (`location.reload`/`assign`/`href` setter) reaches a live
+//! host callback. Hosts implement it re-entrancy-safe: a callback fired
+//! inside script execution must only enqueue its request and return; the
+//! host's event loop drains the queue between frames (the desktop shell pins
+//! that drain point). With no callback installed, the JS entries log a
+//! warning and do nothing — the documented two-tier reality analog, not
+//! simulated. Plan task 1.15 grows this concept into the fuller
+//! `NavigationCallback` and task 1.28 consolidates it into `HostHal`.
+//!
 //! `InputHal` (task 1.6) is the versioned host input contract, implemented by
 //! `Document` in the same pattern as `HostHal`. Until a script runtime
 //! attaches to the pipeline (task 1.9), the input entries produce engine-side
@@ -164,6 +179,30 @@ impl InputHal for crate::dom::Document {
     fn scroll(&mut self, delta: f32) {
         self.scroll_by(delta);
     }
+}
+
+pub const NAVIGATION_HAL_API_VERSION: u32 = 1;
+
+/// Versioned host navigation contract (plan task 1.8), implemented by the
+/// host in the `StorageHal` pattern. Held by `JsEngine` as
+/// `Option<Rc<RefCell<dyn NavigationHal>>>` and reached only through the
+/// `location` JS surface. Re-entrancy rule (pinned): a callback fired inside
+/// script execution or timer dispatch only enqueues its request and returns
+/// immediately — no pipeline work (parse, style, layout, render) may run
+/// inside the call; the host drains its queue between frames.
+pub trait NavigationHal {
+    fn api_version(&self) -> u32 {
+        NAVIGATION_HAL_API_VERSION
+    }
+
+    /// Re-loads the current document (a fresh load; the desktop shell resets
+    /// scroll to 0 — restoration is plan task 5.28).
+    fn reload(&mut self);
+
+    /// Loads `url` as a new document. URL resolution is the host's business
+    /// (engine task 1.13); the desktop shell treats the string as a file
+    /// path.
+    fn assign(&mut self, url: &str);
 }
 
 pub const STORAGE_HAL_API_VERSION: u32 = 1;

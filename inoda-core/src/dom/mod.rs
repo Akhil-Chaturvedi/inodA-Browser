@@ -27,7 +27,11 @@
 //! versioned `hal::HostHal` contract. The document scroll offset (plan task
 //! 1.7) is private for the same reason and moves only through the clamping
 //! `scroll_by`/`scroll_to` accessors; it is a view transform and never marks
-//! the document dirty (horizontal scrolling is locked at 0 for v1).
+//! the document dirty (horizontal scrolling is locked at 0 for v1). The
+//! document URL string and device pixel ratio (plan task 1.8) are private
+//! state set by the host (`set_url` at load; `set_device_pixel_ratio` from a
+//! future OS shell) and exposed to scripts only through the `window.location`
+//! and `window.devicePixelRatio` surfaces; neither marks the document dirty.
 //!
 //! **Resource scheduling** (implementation-plan task 1.26): after parsing,
 //! `Document::discover_resources(&mut doc, loader)` walks the arena once and
@@ -144,6 +148,18 @@ pub struct Document {
     /// Outstanding stylesheet requests. Rendering waits for this to reach
     /// zero; failed stylesheets decrement it like successes (fail-open).
     pending_stylesheets: usize,
+    /// The document URL as set by the host at load time (plan task 1.8).
+    /// State only: URL *resolution* is plan task 1.13. Empty until the host
+    /// sets it; exposed to scripts only through the `window.location` object
+    /// (`href` getter, `hash` get/set, `hashchange`).
+    url: String,
+    /// Device pixel ratio reported to scripts as `window.devicePixelRatio`
+    /// (plan task 1.8). Defaults to 1.0; a future OS shell sets the true
+    /// device value directly through the plain engine-level setter (no HAL
+    /// entry in 1.8). The desktop shell's 2x raster scale is a rendering
+    /// convenience, not a device property, and keeps the 1.0 default: it is
+    /// invisible to CSS and logical layout.
+    device_pixel_ratio: f32,
 }
 
 /// Scheduler bookkeeping for one in-flight resource request.
@@ -762,6 +778,8 @@ impl Default for Document {
             next_resource_id: 1,
             resources: std::collections::HashMap::new(),
             pending_stylesheets: 0,
+            url: String::new(),
+            device_pixel_ratio: 1.0,
         }
     }
 }
@@ -773,6 +791,35 @@ impl Document {
 
     pub fn viewport(&self) -> crate::hal::Viewport {
         self.viewport
+    }
+
+    /// The document URL string set by the host at load time (plan task 1.8).
+    /// Empty when unset. State only: resolution, joining, and `<base href>`
+    /// are plan task 1.13.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Sets the document URL string (plan task 1.8). The host calls this at
+    /// load time, before a script runtime attaches, so boot scripts observe
+    /// the loaded URL through `location.href`. Never marks the document
+    /// dirty: the URL is not content.
+    pub fn set_url(&mut self, url: &str) {
+        self.url = url.to_string();
+    }
+
+    /// The device pixel ratio reported to scripts as
+    /// `window.devicePixelRatio` (plan task 1.8). Defaults to 1.0.
+    pub fn device_pixel_ratio(&self) -> f32 {
+        self.device_pixel_ratio
+    }
+
+    /// Sets the device pixel ratio (plan task 1.8). A plain engine-level
+    /// setter, not a HAL entry in 1.8: a future OS shell sets the true device
+    /// value directly. The desktop shell keeps the 1.0 default (its 2x raster
+    /// scale is a rendering convenience, not a device property).
+    pub fn set_device_pixel_ratio(&mut self, ratio: f32) {
+        self.device_pixel_ratio = ratio;
     }
 
     pub fn set_viewport(

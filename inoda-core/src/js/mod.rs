@@ -10,6 +10,46 @@
 //! - `element.removeEventListener` / `document.removeEventListener` (exact type + callback + capture match)
 //! - `setTimeout`, `setInterval` (cooperative timer queue via `pump()`)
 //!
+//! **The window object (plan task 1.8):** `window` is an immutable alias of
+//! `globalThis` (a getter-only, non-configurable property — a script cannot
+//! overwrite it; every existing global binding is reachable as `window.*`
+//! with zero duplication). Window-level `addEventListener`/
+//! `removeEventListener` are pure JS polyfills over a
+//! `globalThis.__windowListeners` store with the same `{capture, once,
+//! passive}` option semantics as the element/document registries — no engine
+//! state, registration never crosses the bridge. Event dispatch extends the
+//! task-1.5 phased walk with the **uniform super-root rule**: every
+//! dispatched node event reaches the window endpoints — window capture
+//! listeners fire before the node capture walk, window bubble listeners
+//! after the node bubble walk, `currentTarget` bound to the window — so the
+//! document-level `scroll` event reaches window scroll listeners too
+//! (spec-aligned for the current event set; a future event type that must
+//! not reach the window is the moment to add a `bubbles` flag to
+//! `events::Event`). Window-targeted dispatch is separate:
+//! `JsEngine::dispatch_window_event(type)` + polyfill entry
+//! `document._dispatchWindowEvent(type, extraProps?)` fires only window
+//! listeners (target-phase semantics: capture and non-capture in registration
+//! order; document-level listeners never see it — the window's propagation
+//! path is just the window), used for `load` (1.9a) and `hashchange`.
+//!
+//! **`window.location` (plan task 1.8):** a read-only getter over a polyfill
+//! object; state stays engine-side in `Document::url` through the
+//! `_location*Raw` natives. `href` reads the URL and its setter routes to
+//! `NavigationHal::assign`; `hash` get/set rewrites the URL's hash part
+//! engine-side (setting a hash on an empty URL composes `#<hash>`; an
+//! identical set is a no-op) and dispatches a window-targeted `hashchange`
+//! with `oldURL`/`newURL` only on change; `reload()`/`assign(url)` route to
+//! the host's `NavigationHal` callback (`hal.rs`), installed via
+//! `JsEngine::set_navigation`. With no callback installed the navigation
+//! entries log a warning and do nothing (two-tier reality analog, not
+//! simulated). Documented divergences: `window.location = url` assignment is
+//! a silent no-op (browsers navigate on it — a legacy quirk; pages use
+//! `location.href`/`assign`), and fragment scroll-to-element on hash set is
+//! deferred to plan task 1.15. `innerWidth`/`innerHeight` are getter
+//! properties over `Document::viewport()` and `devicePixelRatio` over the
+//! `device_pixel_ratio` field (default 1.0; the desktop shell's 2x raster
+//! scale is a rendering convenience, not a device property, and keeps 1.0).
+
 //! DOM handles are exposed to JavaScript as native `NodeHandle` class instances
 //! wrapping a `generational_arena::Index`. Methods include:
 //! - `handle.tagName` (lazy lookup in arena, no redundant string storage)
@@ -265,6 +305,16 @@ pub struct JsEngine {
     pump_ticks: Rc<Cell<u32>>,
     /// Track start time of the current JS execution block to prevent infinite loops.
     last_start_time: Rc<Cell<Option<Instant>>>,
+    /// Host navigation callback slot (plan task 1.8): the natives created at
+    /// init capture this shared cell, so a host can install the callback any
+    /// time before scripts run (`set_navigation`; the task-1.9a `attach`
+    /// takes it as a parameter and sets it before boot). The engine-facing
+    /// value is `Option<Rc<RefCell<dyn NavigationHal>>>` (the sanctioned
+    /// single-threaded Rc/RefCell idiom); the outer shared cell exists so the
+    /// init-time closures see later installations. Unset -> the reload/assign
+    /// entries log a warning and do nothing (documented two-tier reality
+    /// analog, not simulated).
+    navigation: Rc<RefCell<Option<Rc<RefCell<dyn crate::hal::NavigationHal>>>>>,
 }
 
 /// Flags the JS-side dispatcher read back after one event walk.
@@ -374,6 +424,44 @@ impl JsEngine {
         res
     }
 
+    /// Window-targeted dispatch (plan task 1.8): the event's target and
+    /// currentTarget are both the window and propagation is the window's
+    /// listener store only, with target-phase semantics (capture and
+    /// non-capture listeners fire in registration order). Document-level
+    /// listeners do not fire — the window's propagation path is just the
+    /// window (spec-correct). The engine-side entry stays type-only (`load`
+    /// has no detail); the JS-side `document._dispatchWindowEvent(type,
+    /// extraProps?)` entry accepts the optional detail object used by
+    /// `hashchange`. Needed by 1.9a's `load`.
+    pub fn dispatch_window_event(
+        &self,
+        event_type: impl Into<String>,
+    ) -> Result<DispatchResult, JsEngineError> {
+        self.last_start_time.set(Some(Instant::now()));
+        let res = self.context.with(|ctx| -> Result<DispatchResult, JsEngineError> {
+            let globals = ctx.globals();
+            let doc_obj = js_try(globals.get::<_, rquickjs::Object>("document"), "document")?;
+            let dispatch_func = js_try(
+                doc_obj.get::<_, rquickjs::Function>("_dispatchWindowEvent"),
+                "_dispatchWindowEvent",
+            )?;
+            let result = js_try(
+                dispatch_func.call::<_, rquickjs::Object>((event_type.into(),)),
+                "_dispatchWindowEvent call",
+            )?;
+            let default_prevented =
+                js_try(result.get::<_, bool>("default_prevented"), "default_prevented")?;
+            let propagation_stopped =
+                js_try(result.get::<_, bool>("propagation_stopped"), "propagation_stopped")?;
+            Ok(DispatchResult {
+                default_prevented,
+                propagation_stopped,
+            })
+        });
+        self.last_start_time.set(None);
+        res
+    }
+
     /// Fallible constructor. Prefer this in production so OOM / init failures surface to the host.
     pub fn try_new(document: Document) -> Result<Self, JsEngineError> {
         let runtime = Runtime::new()
@@ -403,10 +491,30 @@ impl JsEngine {
             active_timers: Rc::new(RefCell::new(std::collections::HashSet::new())),
             pump_ticks: Rc::new(Cell::new(0)),
             last_start_time,
+            navigation: Rc::new(RefCell::new(None)),
         };
 
         engine.init_web_api()?;
         Ok(engine)
+    }
+
+    /// Installs the host navigation callback (plan task 1.8). The task-1.9a
+    /// `attach` calls this from its parameter before boot scripts run, so a
+    /// boot-time `location.reload()` reaches a live callback. Replaces any
+    /// previously installed callback (a host installs one runtime per
+    /// document).
+    pub fn set_navigation(&self, navigation: Rc<RefCell<dyn crate::hal::NavigationHal>>) {
+        *self.navigation.borrow_mut() = Some(navigation);
+    }
+
+    /// Takes the installed navigation callback out of its shared slot.
+    /// Cloning the `Rc` keeps the engine-side slot untouched; the clone is
+    /// dropped before any JS callback can run (no native holds a borrow
+    /// across a callback — the established re-entrancy rule).
+    fn navigation_callback(
+        slot: &Rc<RefCell<Option<Rc<RefCell<dyn crate::hal::NavigationHal>>>>>,
+    ) -> Option<Rc<RefCell<dyn crate::hal::NavigationHal>>> {
+        slot.borrow().clone()
     }
 
     /// Exposes Rust functions to the JavaScript global object
@@ -1083,6 +1191,143 @@ impl JsEngine {
                 document_obj.set("_documentRootRaw", document_root_func),
                 "document _documentRootRaw",
             )?;
+
+            // Window/viewport natives (plan task 1.8): state-only bridges over
+            // the existing Document viewport accessor and the new device
+            // pixel ratio field. The JS wrappers expose them as getter
+            // properties on window === globalThis.
+            let inner_width_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> u32 {
+                        let doc = doc_ref.borrow();
+                        doc.viewport().width
+                    }
+                }),
+                "Function _innerWidthRaw",
+            )?;
+            js_try(
+                document_obj.set("_innerWidthRaw", inner_width_func),
+                "document _innerWidthRaw",
+            )?;
+            let inner_height_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> u32 {
+                        let doc = doc_ref.borrow();
+                        doc.viewport().height
+                    }
+                }),
+                "Function _innerHeightRaw",
+            )?;
+            js_try(
+                document_obj.set("_innerHeightRaw", inner_height_func),
+                "document _innerHeightRaw",
+            )?;
+            let device_pixel_ratio_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> f32 {
+                        let doc = doc_ref.borrow();
+                        doc.device_pixel_ratio()
+                    }
+                }),
+                "Function _devicePixelRatioRaw",
+            )?;
+            js_try(
+                document_obj.set("_devicePixelRatioRaw", device_pixel_ratio_func),
+                "document _devicePixelRatioRaw",
+            )?;
+
+            // Location natives (plan task 1.8): state-only bridges over
+            // Document::url. _locationSetHashRaw rewrites the hash part
+            // engine-side and reports whether anything changed (like the
+            // scroll natives); the JS wrapper builds and dispatches the
+            // window-targeted hashchange event on change only. Setting a
+            // hash on an empty URL composes the URL to #<hash> (state-only);
+            // an identical set is a no-op. _locationAssignRaw/
+            // _locationReloadRaw route to the NavigationHal callback when
+            // installed; without one they log a warning and do nothing
+            // (documented two-tier reality analog).
+            let location_href_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> String {
+                        let doc = doc_ref.borrow();
+                        doc.url().to_string()
+                    }
+                }),
+                "Function _locationHrefRaw",
+            )?;
+            js_try(
+                document_obj.set("_locationHrefRaw", location_href_func),
+                "document _locationHrefRaw",
+            )?;
+            let location_assign_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let navigation = self.navigation.clone();
+                    move |url: String| {
+                        match JsEngine::navigation_callback(&navigation) {
+                            Some(callback) => callback.borrow_mut().assign(&url),
+                            None => println!(
+                                "[JS console.warn] location navigation to \"{url}\" ignored: \
+                                 no navigation callback attached"
+                            ),
+                        }
+                    }
+                }),
+                "Function _locationAssignRaw",
+            )?;
+            js_try(
+                document_obj.set("_locationAssignRaw", location_assign_func),
+                "document _locationAssignRaw",
+            )?;
+            let location_reload_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let navigation = self.navigation.clone();
+                    move || {
+                        match JsEngine::navigation_callback(&navigation) {
+                            Some(callback) => callback.borrow_mut().reload(),
+                            None => println!(
+                                "[JS console.warn] location.reload() ignored: \
+                                 no navigation callback attached"
+                            ),
+                        }
+                    }
+                }),
+                "Function _locationReloadRaw",
+            )?;
+            js_try(
+                document_obj.set("_locationReloadRaw", location_reload_func),
+                "document _locationReloadRaw",
+            )?;
+            let location_set_hash_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move |hash: String| -> bool {
+                        let mut doc = doc_ref.borrow_mut();
+                        let url = doc.url().to_string();
+                        let fragment = hash.strip_prefix('#').unwrap_or(&hash);
+                        let base = url.split('#').next().unwrap_or("");
+                        let next = if fragment.is_empty() {
+                            base.to_string()
+                        } else {
+                            format!("{base}#{fragment}")
+                        };
+                        if next == url {
+                            false
+                        } else {
+                            doc.set_url(&next);
+                            true
+                        }
+                    }
+                }),
+                "Function _locationSetHashRaw",
+            )?;
+            js_try(
+                document_obj.set("_locationSetHashRaw", location_set_hash_func),
+                "document _locationSetHashRaw",
+            )?;
             js_try(globals.set("document", document_obj), "globals document")?;
 
             // The dispatcher polyfill is event-shaped (task 1.4) and phased
@@ -1213,7 +1458,9 @@ impl JsEngine {
                     globalThis.scrollBy = function(x, y) {
                         if (document._scrollByRaw(Number(y))) document._dispatchScrollEvent();
                     };
-                    // window re-homes these bindings at plan task 1.8.
+                    // The scroll bindings live on window === globalThis
+                    // (plan task 1.8 defines `window` as an immutable alias
+                    // of globalThis below).
                     Object.defineProperty(globalThis, "scrollY", {
                         get() { return document._scrollYRaw(); }
                     });
@@ -1311,7 +1558,38 @@ impl JsEngine {
                             };
                         }
 
-                        // Capture: root -> parent-of-target.
+                        // Invokes one window phase (plan task 1.8) over a
+                        // snapshot of the live window list: capture entries
+                        // in the capture phase, non-capture entries in the
+                        // bubble phase (the same flag filter as node phases;
+                        // window-targeted dispatches use the target-phase
+                        // helper below instead). currentTarget is the window
+                        // (=== globalThis); once entries are removed from the
+                        // live store when reached.
+                        function invokeWindow(phase) {
+                            let store = globalThis.__windowListeners;
+                            if (!store || !store[event.type]) return;
+                            let snapshot = store[event.type].slice();
+                            for (let entry of snapshot) {
+                                if (phase === "capture" && !entry.capture) continue;
+                                if (phase === "bubble" && entry.capture) continue;
+                                if (entry.once) {
+                                    let live = store[event.type];
+                                    let at = live.indexOf(entry);
+                                    if (at !== -1) live.splice(at, 1);
+                                }
+                                event.currentTarget = globalThis;
+                                entry.callback.call(globalThis, event);
+                            }
+                        }
+
+                        // Capture: the window super-root listens first
+                        // (plan task 1.8, uniform super-root rule: every
+                        // dispatched node event reaches the window endpoints,
+                        // before the node path in capture and after it in
+                        // bubble), then root -> parent-of-target.
+                        invokeWindow("capture");
+                        if (event.__propagationStopped) return done();
                         for (let i = path.length - 1; i >= 1; i--) {
                             invokeNode(path[i], "capture");
                             if (event.__propagationStopped) return done();
@@ -1324,8 +1602,153 @@ impl JsEngine {
                             invokeNode(path[i], "bubble");
                             if (event.__propagationStopped) return done();
                         }
+                        // Bubble: the window super-root listens last (plan
+                        // task 1.8). A root bubble stopPropagation above
+                        // already returned, so a stopped walk never reaches
+                        // the window endpoints.
+                        invokeWindow("bubble");
                         return done();
                     };
+
+                    // ---- window object (plan task 1.8) ----
+
+                    // window is an immutable alias of globalThis: a getter
+                    // property (non-configurable) that cannot be overwritten
+                    // or deleted, matching browsers. The invariant
+                    // window === globalThis holds; every existing global
+                    // binding (document, scrollY, scrollTo, scrollBy,
+                    // console, timers) is reachable as window.* with zero
+                    // duplication.
+                    Object.defineProperty(globalThis, "window", {
+                        get: function() { return globalThis; }
+                    });
+
+                    // Window-level listener registry: pure JS, mirroring
+                    // document.__listeners over a globalThis.__windowListeners
+                    // store with the same {capture, once, passive} option
+                    // semantics (registration never crosses the bridge).
+                    // `passive` is stored for parity; nothing to opt out of
+                    // in v1.
+                    window.addEventListener = function(eventType, cb, options) {
+                        globalThis.__windowListeners = globalThis.__windowListeners || {};
+                        globalThis.__windowListeners[eventType] =
+                            globalThis.__windowListeners[eventType] || [];
+                        globalThis.__windowListeners[eventType].push(
+                            document._makeListener(options, cb)
+                        );
+                    };
+                    window.removeEventListener = function(eventType, cb, capture) {
+                        if (!globalThis.__windowListeners || !globalThis.__windowListeners[eventType]) return;
+                        let wantCapture = (typeof capture === "boolean")
+                            ? capture
+                            : !!(capture && capture.capture === true);
+                        globalThis.__windowListeners[eventType] =
+                            globalThis.__windowListeners[eventType].filter(
+                                function(entry) {
+                                    return !(entry.callback === cb && entry.capture === wantCapture);
+                                }
+                            );
+                    };
+
+                    // Window-targeted dispatch entry (plan task 1.8): target
+                    // = currentTarget = window; propagation is the window
+                    // listener store only, with target-phase semantics
+                    // (capture and non-capture listeners fire in registration
+                    // order). Document-level listeners do not fire: the
+                    // window's propagation path is just the window
+                    // (spec-correct). The optional extraProps object is
+                    // merged into the built event (undefined-tolerant) so
+                    // hashchange can carry oldURL/newURL; the engine-side
+                    // dispatch_window_event entry stays type-only.
+                    document._dispatchWindowEvent = function(type, extraProps) {
+                        let event = {
+                            type: type,
+                            target: globalThis,
+                            currentTarget: globalThis,
+                            key: undefined,
+                            code: undefined,
+                            keyCode: undefined,
+                            ctrlKey: false,
+                            altKey: false,
+                            shiftKey: false,
+                            metaKey: false,
+                            defaultPrevented: false,
+                            preventDefault: function() { this.defaultPrevented = true; },
+                            stopPropagation: function() { this.__propagationStopped = true; },
+                        };
+                        if (extraProps !== undefined && extraProps !== null) {
+                            for (let name in extraProps) event[name] = extraProps[name];
+                        }
+                        let store = globalThis.__windowListeners;
+                        if (store && store[type]) {
+                            let snapshot = store[type].slice();
+                            for (let entry of snapshot) {
+                                if (entry.once) {
+                                    let live = store[type];
+                                    let at = live.indexOf(entry);
+                                    if (at !== -1) live.splice(at, 1);
+                                }
+                                event.currentTarget = globalThis;
+                                entry.callback.call(globalThis, event);
+                            }
+                        }
+                        return {
+                            default_prevented: event.defaultPrevented,
+                            propagation_stopped: !!event.__propagationStopped,
+                        };
+                    };
+
+                    // Viewport getters (plan task 1.8): getter properties over
+                    // the state-only natives reading Document::viewport() and
+                    // the device pixel ratio field (default 1.0; the desktop
+                    // shell's 2x raster scale is a rendering convenience, not
+                    // a device property).
+                    Object.defineProperty(globalThis, "innerWidth", {
+                        get: function() { return document._innerWidthRaw(); }
+                    });
+                    Object.defineProperty(globalThis, "innerHeight", {
+                        get: function() { return document._innerHeightRaw(); }
+                    });
+                    Object.defineProperty(globalThis, "devicePixelRatio", {
+                        get: function() { return document._devicePixelRatioRaw(); }
+                    });
+
+                    // window.location (plan task 1.8): a read-only getter over
+                    // a polyfill object; state stays engine-side through the
+                    // _location*Raw natives. Browsers navigate on
+                    // `window.location = url` (a legacy quirk); v1 assignment
+                    // is a silent no-op (documented divergence; pages use
+                    // location.href/assign). The hash getter returns the
+                    // suffix including '#', "" when absent; the hash setter
+                    // lets the native rewrite the hash part of the URL and
+                    // dispatches a window-targeted hashchange with
+                    // oldURL/newURL string properties only on change
+                    // (identical sets fire nothing). Fragment
+                    // scroll-to-element on hash set is deferred to plan task
+                    // 1.15 (documented divergence).
+                    var __location = {
+                        get href() { return document._locationHrefRaw(); },
+                        set href(value) { document._locationAssignRaw(String(value)); },
+                        get hash() {
+                            let url = document._locationHrefRaw();
+                            let at = url.indexOf('#');
+                            return at === -1 ? "" : url.slice(at);
+                        },
+                        set hash(value) {
+                            let old = document._locationHrefRaw();
+                            if (document._locationSetHashRaw(String(value))) {
+                                document._dispatchWindowEvent('hashchange', {
+                                    oldURL: old,
+                                    newURL: document._locationHrefRaw(),
+                                });
+                            }
+                        },
+                        reload: function() { document._locationReloadRaw(); },
+                        assign: function(url) { document._locationAssignRaw(String(url)); },
+                    };
+                    Object.defineProperty(globalThis, "location", {
+                        get: function() { return __location; }
+                    });
                     "#,
                 ),
                 "ctx.eval bootstrap",
@@ -1593,6 +2016,8 @@ mod tests {
     use super::{DispatchResult, JsEngine};
     use crate::dom::{Document, Node, NodeId};
     use crate::events::{Event, KeyData, Modifiers};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn find_element(doc: &Document, tag: &str) -> NodeId {
         doc.nodes
@@ -2178,5 +2603,446 @@ mod tests {
         }
         engine.execute_script("__probe();").expect("probe");
         assert_eq!(read_global(&engine, "__active"), "true");
+    }
+
+    // ---- Window object (plan task 1.8) ----
+
+    /// Records NavigationHal calls as `"reload"` / `"assign:<url>"` strings.
+    #[derive(Default)]
+    struct RecordingNavigation {
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl crate::hal::NavigationHal for RecordingNavigation {
+        fn reload(&mut self) {
+            self.calls.borrow_mut().push("reload".to_string());
+        }
+        fn assign(&mut self, url: &str) {
+            self.calls
+                .borrow_mut()
+                .push(format!("assign:{url}"));
+        }
+    }
+
+    #[test]
+    fn window_is_an_immutable_alias_of_global_this() {
+        let doc = crate::html::parse_html("<body><p>x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        engine
+            .execute_script(
+                "globalThis.__probe = 'kept';\
+                 globalThis.__shape = 'unset';\
+                 try { window = {}; } catch (e) { globalThis.__threw = 'threw'; }\
+                 let d = Object.getOwnPropertyDescriptor(globalThis, 'window');\
+                 globalThis.__shape = [\
+                     String(window === globalThis),\
+                     String(window === window),\
+                     String(globalThis.__probe),\
+                     String(typeof d.get) + '|' + String(d.set === undefined) + '|'\
+                         + String(d.configurable),\
+                     String(window.document === document),\
+                     String(typeof window.scrollTo) + '|' + String(typeof window.setTimeout) + '|'\
+                         + String(typeof window.console),\
+                 ].join('|');",
+            )
+            .expect("probe window alias");
+
+        // The invariant holds after the overwrite attempt. Pinned: rquickjs
+        // evals in strict mode (EvalOptions::default strict = true), so the
+        // assignment to the getter-only non-configurable property throws
+        // (sloppy mode would silently ignore it — the binding still resolves
+        // either way, which is the pinned assertion).
+        assert_eq!(read_global(&engine, "__threw"), "threw");
+        assert_eq!(
+            read_global(&engine, "__shape"),
+            "true|true|kept|function|true|false|true|function|function|object"
+        );
+    }
+
+    #[test]
+    fn window_endpoints_surround_the_node_phases_in_order() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let p_id = *doc.id_map.get("x").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__order = [];\
+                 function push(label) { return function() { globalThis.__order.push(label); }; }\
+                 window.addEventListener('go', push('winC'), { capture: true });\
+                 window.addEventListener('go', push('winB'));\
+                 document.addEventListener('go', push('docC'), { capture: true });\
+                 document.addEventListener('go', push('docB'));\
+                 var p = document.getElementById('x');\
+                 p.addEventListener('go', push('pT'));",
+            )
+            .expect("register listeners");
+
+        let result = engine
+            .dispatch_event(Event::new("go", p_id))
+            .expect("dispatch");
+        assert!(!result.default_prevented);
+        assert!(!result.propagation_stopped);
+
+        // Uniform super-root rule: window capture fires before the root
+        // capture listener, window bubble fires after the root bubble
+        // listener.
+        assert_eq!(read_global(&engine, "__order"), "winC,docC,pT,docB,winB");
+
+        // A window listener reads currentTarget === window and the same
+        // spec-shaped event object.
+        engine
+            .execute_script(
+                "globalThis.__win = 'unset';\
+                 window.addEventListener('probe', function(e) {\
+                    globalThis.__win = [\
+                        String(this === window),\
+                        String(e.currentTarget === window),\
+                        String(e.target.tagName),\
+                        String(typeof e.stopPropagation),\
+                    ].join('|');\
+                 });",
+            )
+            .expect("register probe");
+        engine
+            .dispatch_event(Event::new("probe", p_id))
+            .expect("dispatch probe");
+        assert_eq!(read_global(&engine, "__win"), "true|true|p|function");
+    }
+
+    #[test]
+    fn stop_propagation_observations_between_window_endpoints_and_phases() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let p_id = *doc.id_map.get("x").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // A root bubble stopPropagation prevents window bubble listeners.
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 window.addEventListener('s', function() { globalThis.__log.push('winB'); });\
+                 document.addEventListener('s', function(e) {\
+                    globalThis.__log.push('docB');\
+                    e.stopPropagation();\
+                 });",
+            )
+            .expect("register root stop");
+        let result = engine
+            .dispatch_event(Event::new("s", p_id))
+            .expect("dispatch");
+        assert!(result.propagation_stopped);
+        assert_eq!(read_global(&engine, "__log"), "docB");
+
+        // A window listener's stopPropagation is terminal: nothing after it
+        // fires (here the window capture stops the whole walk).
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 window.addEventListener('s2', function(e) {\
+                    globalThis.__log.push('winC');\
+                    e.stopPropagation();\
+                 }, { capture: true });\
+                 document.addEventListener('s2', function() { globalThis.__log.push('docC'); });\
+                 document.getElementById('x').addEventListener('s2', function() {\
+                    globalThis.__log.push('pT');\
+                 });\
+                 window.addEventListener('s2', function() { globalThis.__log.push('winB'); });",
+            )
+            .expect("register window stop");
+        let result = engine
+            .dispatch_event(Event::new("s2", p_id))
+            .expect("dispatch");
+        assert!(result.propagation_stopped);
+        assert_eq!(read_global(&engine, "__log"), "winC");
+    }
+
+    #[test]
+    fn once_and_exact_removal_work_at_window_level() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let p_id = *doc.id_map.get("x").expect("p id");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 var once = function() { globalThis.__log.push('once'); };\
+                 var stay = function() { globalThis.__log.push('stay'); };\
+                 window.addEventListener('ping', once, { once: true });\
+                 window.addEventListener('ping', stay);\
+                 window.addEventListener('ping', once, { once: true });",
+            )
+            .expect("register listeners");
+
+        engine
+            .dispatch_event(Event::new("ping", p_id))
+            .expect("dispatch 1");
+        // Two once entries share one callback but are distinct registry
+        // entries; the snapshot fires them in registration order
+        // (once, stay, once) and removes each when reached.
+        assert_eq!(read_global(&engine, "__log"), "once,stay,once");
+        engine
+            .dispatch_event(Event::new("ping", p_id))
+            .expect("dispatch 2");
+        assert_eq!(read_global(&engine, "__log"), "once,stay,once,stay");
+
+        // Exact (type, callback, capture) removal: the capture-registered
+        // twin survives a non-capture removal.
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 var cap = function() { globalThis.__log.push('cap'); };\
+                 var bub = function() { globalThis.__log.push('bub'); };\
+                 window.addEventListener('rm', cap, { capture: true });\
+                 window.addEventListener('rm', bub);\
+                 window.removeEventListener('rm', cap, false);\
+                 window.removeEventListener('rm', bub, { capture: false });",
+            )
+            .expect("register and partially remove");
+        engine
+            .dispatch_event(Event::new("rm", p_id))
+            .expect("dispatch rm 1");
+        assert_eq!(read_global(&engine, "__log"), "cap");
+        engine
+            .execute_script("window.removeEventListener('rm', cap, true); globalThis.__log = [];")
+            .expect("remove capture listener");
+        engine
+            .dispatch_event(Event::new("rm", p_id))
+            .expect("dispatch rm 2");
+        assert_eq!(read_global(&engine, "__log"), "");
+    }
+
+    #[test]
+    fn scroll_event_reaches_a_window_bubble_listener() {
+        // Regression guard for the 1.7 document-listener behavior under the
+        // uniform super-root rule: document scroll events reach window
+        // listeners in browsers, so window-level scroll listeners become
+        // live as a side effect of the rule (documented in the log).
+        let engine = scroll_engine();
+
+        engine
+            .execute_script(
+                "globalThis.__docFires = 0;\
+                 globalThis.__winFires = 0;\
+                 globalThis.__winAtDoc = 'unset';\
+                 document.addEventListener('scroll', function() {\
+                    globalThis.__docFires += 1;\
+                    globalThis.__winAtDoc = String(globalThis.__winFires);\
+                 });\
+                 window.addEventListener('scroll', function(e) {\
+                    globalThis.__winFires += 1;\
+                 });",
+            )
+            .expect("register listeners");
+
+        engine.execute_script("scrollBy(0, 40.0);").expect("scrollBy");
+        assert_eq!(read_global(&engine, "__docFires"), "1");
+        assert_eq!(read_global(&engine, "__winFires"), "1");
+        // The window bubble listener runs after the document (root) bubble
+        // listener, so the document listener observed zero window fires.
+        assert_eq!(read_global(&engine, "__winAtDoc"), "0");
+
+        // Clamped no-ops fire nothing on either tier.
+        engine.execute_script("scrollBy(0, -100.0);").expect("scroll");
+        engine.execute_script("scrollBy(0, -100.0);").expect("no-op");
+        assert_eq!(read_global(&engine, "__docFires"), "2");
+        assert_eq!(read_global(&engine, "__winFires"), "2");
+    }
+
+    #[test]
+    fn dispatch_window_event_reaches_window_listeners_only() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__log = [];\
+                 document.addEventListener('load', function(e) {\
+                    globalThis.__log.push('doc:' + e.currentTarget);  \
+                 }, { capture: true });\
+                 document.addEventListener('load', function() { globalThis.__log.push('docB'); });\
+                 window.addEventListener('load', function(e) {\
+                    globalThis.__log.push([\
+                        String(e.target === window),\
+                        String(e.currentTarget === window),\
+                        String(e.type),\
+                    ].join('|'));\
+                 });",
+            )
+            .expect("register listeners");
+
+        let result = engine
+            .dispatch_window_event("load")
+            .expect("dispatch window event");
+        assert!(!result.default_prevented);
+        assert!(!result.propagation_stopped);
+
+        // The window's propagation path is just the window: document-level
+        // listeners (capture and bubble) do not see the event.
+        assert_eq!(read_global(&engine, "__log"), "true|true|load");
+    }
+
+    #[test]
+    fn inner_width_and_height_track_the_document_viewport() {
+        let doc = crate::html::parse_html("<body><p>x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        assert_eq!(read_global(&engine, "innerWidth"), "240");
+        assert_eq!(read_global(&engine, "innerHeight"), "320");
+
+        crate::hal::HostHal::set_viewport(&mut *engine.document.borrow_mut(), 320, 240)
+            .expect("viewport");
+        assert_eq!(read_global(&engine, "innerWidth"), "320");
+        assert_eq!(read_global(&engine, "innerHeight"), "240");
+
+        // They are getter properties, not data fields.
+        engine
+            .execute_script(
+                "let d = Object.getOwnPropertyDescriptor(globalThis, 'innerWidth');\
+                 globalThis.__shape = String(typeof d.get) + '|' + String(d.set === undefined);",
+            )
+            .expect("descriptor probe");
+        assert_eq!(read_global(&engine, "__shape"), "function|true");
+    }
+
+    #[test]
+    fn device_pixel_ratio_defaults_to_one_and_tracks_the_setter() {
+        let doc = crate::html::parse_html("<body><p>x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        assert_eq!(read_global(&engine, "devicePixelRatio"), "1");
+
+        engine
+            .document
+            .borrow_mut()
+            .set_device_pixel_ratio(2.0);
+        assert_eq!(read_global(&engine, "devicePixelRatio"), "2");
+    }
+
+    #[test]
+    fn location_href_reads_document_url_and_setter_routes_to_callback() {
+        let mut doc = crate::html::parse_html("<body><p>x</p></body>");
+        doc.set_url("page.html");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        assert_eq!(
+            engine.execute_script("location.href").expect("href"),
+            "page.html"
+        );
+
+        let nav = Rc::new(RefCell::new(RecordingNavigation::default()));
+        engine.set_navigation(nav.clone());
+        engine
+            .execute_script("location.href = 'other.html';")
+            .expect("href set");
+        assert_eq!(nav.borrow().calls.borrow().clone(), vec!["assign:other.html"]);
+
+        // The href setter routes through assign semantics only; the URL
+        // state itself changes when the host loads the assigned document.
+        assert_eq!(
+            engine.execute_script("location.href").expect("href"),
+            "page.html"
+        );
+    }
+
+    #[test]
+    fn hash_set_fires_window_hashchange_with_old_and_new_urls() {
+        let mut doc = crate::html::parse_html("<body><p>x</p></body>");
+        doc.set_url("page.html");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__events = [];\
+                 window.addEventListener('hashchange', function(e) {\
+                    globalThis.__events.push([\
+                        e.oldURL, e.newURL,\
+                        String(e.target === window),\
+                        String(e.currentTarget === window),\
+                    ].join('|'));\
+                 });",
+            )
+            .expect("register hashchange listener");
+
+        engine.execute_script("location.hash = '#section';").expect("hash set");
+        assert_eq!(read_global(&engine, "__events"), "page.html|page.html#section|true|true");
+
+        // An identical set fires nothing.
+        engine.execute_script("location.hash = '#section';").expect("same hash");
+        assert_eq!(read_global(&engine, "__events"), "page.html|page.html#section|true|true");
+
+        // The hash getter returns the suffix including '#'; a leading '#'
+        // in the assigned value is normalized away.
+        assert_eq!(
+            engine.execute_script("location.hash").expect("hash get"),
+            "#section"
+        );
+        engine.execute_script("location.hash = 'other';").expect("bare hash set");
+        assert_eq!(read_global(&engine, "__events"), "page.html|page.html#section|true|true,page.html#section|page.html#other|true|true");
+
+        // Setting the empty hash removes the fragment (and fires when the
+        // fragment existed).
+        engine.execute_script("location.hash = '';").expect("empty hash");
+        assert_eq!(
+            engine.execute_script("location.href").expect("href"),
+            "page.html"
+        );
+        assert_eq!(read_global(&engine, "__events").split(',').count(), 3);
+    }
+
+    #[test]
+    fn hash_set_on_empty_url_composes_the_fragment() {
+        let doc = crate::html::parse_html("<body><p>x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__events = [];\
+                 window.addEventListener('hashchange', function(e) {\
+                    globalThis.__events.push(e.oldURL + '>' + e.newURL);\
+                 });",
+            )
+            .expect("register hashchange listener");
+
+        engine.execute_script("location.hash = '#top';").expect("hash set");
+        assert_eq!(
+            engine.execute_script("location.href").expect("href"),
+            "#top"
+        );
+        assert_eq!(read_global(&engine, "__events"), ">#top");
+    }
+
+    #[test]
+    fn reload_and_assign_deliver_exact_callback_args() {
+        let doc = crate::html::parse_html("<body><p>x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let nav = Rc::new(RefCell::new(RecordingNavigation::default()));
+        engine.set_navigation(nav.clone());
+
+        engine.execute_script("location.reload();").expect("reload");
+        engine
+            .execute_script("location.assign('next.html');")
+            .expect("assign");
+        assert_eq!(
+            nav.borrow().calls.borrow().clone(),
+            vec!["reload".to_string(), "assign:next.html".to_string()]
+        );
+    }
+
+    #[test]
+    fn unset_navigation_callback_warns_and_noops() {
+        let mut doc = crate::html::parse_html("<body><p>x</p></body>");
+        doc.set_url("page.html");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // No callback installed: the entries must not panic and must not
+        // change engine state (the warning goes to the console sink).
+        engine.execute_script("location.reload();").expect("reload");
+        engine
+            .execute_script("location.assign('other.html');")
+            .expect("assign");
+        engine
+            .execute_script("location.href = 'other.html';")
+            .expect("href set");
+        engine
+            .execute_script("location.hash = '#x';")
+            .expect("hash set");
+        assert_eq!(
+            engine.execute_script("location.href").expect("href"),
+            "page.html#x",
+            "hash stays state-only; navigation entries are no-ops"
+        );
     }
 }

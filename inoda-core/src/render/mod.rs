@@ -14,7 +14,7 @@
 //! parent origin; absolute children resolve against the nearest positioned
 //! ancestor, matching `layout::dump_layout`. Comment, doctype, and inert
 //! element subtrees (`dom::is_inert_element_name`: template, script, style,
-//! noscript) draw nothing.
+//! and noscript while scripting is enabled) draw nothing.
 
 use cosmic_text::Buffer;
 use std::collections::HashMap;
@@ -90,7 +90,13 @@ pub fn draw_layout_tree<R: RendererBackend>(
 
                     // Inert element subtrees (template/script/style/
                     // noscript) draw nothing, including their text.
-                    if crate::dom::is_inert_element_name(&data.tag_name) {
+                    // noscript is inert only while scripting is enabled:
+                    // parsed with the matching flag off, its children are
+                    // real elements and render (plan task 1.9a).
+                    if crate::dom::is_inert_element_name(
+                        &data.tag_name,
+                        document.scripting_enabled(),
+                    ) {
                         continue;
                     }
 

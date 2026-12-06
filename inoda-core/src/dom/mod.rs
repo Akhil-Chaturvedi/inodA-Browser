@@ -32,6 +32,10 @@
 //! state set by the host (`set_url` at load; `set_device_pixel_ratio` from a
 //! future OS shell) and exposed to scripts only through the `window.location`
 //! and `window.devicePixelRatio` surfaces; neither marks the document dirty.
+//! Document readiness (plan task 1.9a) moves only through the attach
+//! pipeline (`Loading` -> `Interactive` -> `Complete`), and the scripting
+//! permission (default true) is set pre-attach by the host; with scripting
+//! off, `noscript` parses as real elements and is not inert.
 //!
 //! **Resource scheduling** (implementation-plan task 1.26): after parsing,
 //! `Document::discover_resources(&mut doc, loader)` walks the arena once and
@@ -65,15 +69,22 @@ pub(crate) use dump::{node_key, push_json_number, push_json_string};
 ///
 /// Until a UA stylesheet exists (implementation-plan task 2.18), this is the
 /// hardcoded equivalent of the UA `display: none` rules for raw-text and
-/// inert elements: `<script>` and `<noscript>` (scripting is always enabled
-/// in this engine, so `noscript` parses as raw text) would otherwise render
-/// their source as page text, and `<template>` contents are inert per spec.
-/// `<style>` text also feeds the stylesheet and must not double as visible
-/// text. `head`/`title` are deliberately absent: rendering their text is the
+/// inert elements: `<script>` and `<noscript>` (with scripting enabled,
+/// `noscript` parses as raw text) would otherwise render their source as
+/// page text, and `<template>` contents are inert per spec. `<style>` text
+/// also feeds the stylesheet and must not double as visible text.
+/// `head`/`title` are deliberately absent: rendering their text is the
 /// pre-html5ever behavior the committed goldens encode, and task 2.18 owns
-/// hiding them.
-pub fn is_inert_element_name(name: &str) -> bool {
-    matches!(name, "template" | "script" | "style" | "noscript")
+/// hiding them. Since task 1.9a, `<noscript>` is inert only while scripting
+/// is enabled: parsed with the matching html5ever scripting flag off, its
+/// children are real elements and must render (the `--no-script` fallback
+/// page), while its `script` descendants stay inert (and unexecuted).
+pub fn is_inert_element_name(name: &str, scripting_enabled: bool) -> bool {
+    match name {
+        "template" | "script" | "style" => true,
+        "noscript" => scripting_enabled,
+        _ => false,
+    }
 }
 
 pub const MAX_ATTRIBUTES: usize = 32;
@@ -98,6 +109,23 @@ pub struct TextMeasureContext {
     /// Last definite width from Taffy's measure callback (cache when unchanged between probes).
     pub last_measure_width: Option<f32>,
     pub last_line_count: f32,
+}
+
+/// Document readiness (plan task 1.9a).
+///
+/// `Loading` on a fresh document; the task-1.9a attach pipeline moves it to
+/// `Interactive` before inline scripts execute and to `Complete` after the
+/// `DOMContentLoaded` dispatch. Scripts observe `"interactive"` because they
+/// execute post-parse: the spec's mid-parse `"loading"` execution model is
+/// not reproducible in a one-shot parser (a documented divergence; scripts
+/// that mutate the tree cannot desync the walk because the boot snapshots
+/// first and executes second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadyState {
+    #[default]
+    Loading,
+    Interactive,
+    Complete,
 }
 
 /// A DOM document backed by a generational arena.
@@ -160,6 +188,17 @@ pub struct Document {
     /// convenience, not a device property, and keeps the 1.0 default: it is
     /// invisible to CSS and logical layout.
     device_pixel_ratio: f32,
+    /// Document readiness (plan task 1.9a), moved only by the attach
+    /// pipeline (`Loading` -> `Interactive` -> `Complete`) and reported to
+    /// scripts through the `document.readyState` getter.
+    ready_state: ReadyState,
+    /// Whether the document permits scripts (plan task 1.9a). Default true;
+    /// the host sets it pre-attach through the setter. Scripting off means
+    /// `JsEngine::attach` performs the state transitions and the
+    /// DOMContentLoaded/load dispatches but executes nothing, and the shell
+    /// additionally skips creating the runtime entirely; `<noscript>` parsed
+    /// with the matching html5ever flag holds real elements that render.
+    scripting_enabled: bool,
 }
 
 /// Scheduler bookkeeping for one in-flight resource request.
@@ -780,6 +819,8 @@ impl Default for Document {
             pending_stylesheets: 0,
             url: String::new(),
             device_pixel_ratio: 1.0,
+            ready_state: ReadyState::Loading,
+            scripting_enabled: true,
         }
     }
 }
@@ -820,6 +861,46 @@ impl Document {
     /// scale is a rendering convenience, not a device property).
     pub fn set_device_pixel_ratio(&mut self, ratio: f32) {
         self.device_pixel_ratio = ratio;
+    }
+
+    /// The document readiness (plan task 1.9a), reported to scripts through
+    /// the `document.readyState` getter as `"loading"`/`"interactive"`/
+    /// `"complete"`.
+    pub fn ready_state(&self) -> ReadyState {
+        self.ready_state
+    }
+
+    /// Moves the document readiness (plan task 1.9a). Internal to the attach
+    /// pipeline in v1: `Loading` -> `Interactive` before inline scripts
+    /// execute, `Complete` after the DOMContentLoaded dispatch.
+    pub fn set_ready_state(&mut self, state: ReadyState) {
+        self.ready_state = state;
+    }
+
+    /// Whether the document permits scripts (plan task 1.9a). Default true.
+    pub fn scripting_enabled(&self) -> bool {
+        self.scripting_enabled
+    }
+
+    /// Sets the scripting permission (plan task 1.9a). The host calls this
+    /// pre-attach (or parses with the matching html5ever flag through
+    /// `html::parse_html_with_scripting`, which records the same value
+    /// here). Scripting off: `JsEngine::attach` performs the state
+    /// transitions and the DOMContentLoaded/load dispatches but executes
+    /// nothing, and the shell skips creating the runtime entirely.
+    pub fn set_scripting_enabled(&mut self, enabled: bool) {
+        self.scripting_enabled = enabled;
+    }
+
+    /// Inserts a node into the arena without marking the document dirty and
+    /// without touching the id map (the node carries no attributes yet —
+    /// later `setAttribute("id", ...)` calls register it). Used by the JS
+    /// `createElement` bridge (plan task 1.9a mutation-dirty rule): a
+    /// detached node is invisible until appended, so creation alone must not
+    /// trigger a content-dirt re-render. The parser path uses
+    /// [`Document::add_node`], which marks dirty.
+    pub fn add_detached_node(&mut self, node: Node) -> NodeId {
+        self.nodes.insert(node)
     }
 
     pub fn set_viewport(
@@ -1644,7 +1725,7 @@ impl Document {
             match self.nodes.get(node_id) {
                 Some(Node::Element(data)) => {
                     if data.computed.display == DisplayKeyword::None
-                        || is_inert_element_name(&data.tag_name)
+                        || is_inert_element_name(&data.tag_name, self.scripting_enabled())
                     {
                         skip_subtree = true;
                     } else if !subtree_skipped && self.is_focusable_element(data) {
@@ -1855,4 +1936,57 @@ fn discover_candidate(element: &ElementData) -> Option<(crate::ResourceKind, Str
         return None;
     }
     Some((kind, url.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Document, ReadyState, is_inert_element_name};
+
+    #[test]
+    fn noscript_is_inert_only_while_scripting_is_enabled() {
+        assert!(is_inert_element_name("noscript", true));
+        assert!(!is_inert_element_name("noscript", false));
+        for name in ["template", "script", "style"] {
+            assert!(is_inert_element_name(name, false), "{name} stays inert");
+            assert!(is_inert_element_name(name, true), "{name} stays inert");
+        }
+        assert!(!is_inert_element_name("p", true));
+        assert!(!is_inert_element_name("p", false));
+    }
+
+    #[test]
+    fn ready_state_and_scripting_default_and_move() {
+        let mut doc = Document::new();
+        assert_eq!(doc.ready_state(), ReadyState::Loading);
+        assert!(doc.scripting_enabled());
+
+        doc.set_ready_state(ReadyState::Interactive);
+        assert_eq!(doc.ready_state(), ReadyState::Interactive);
+        doc.set_ready_state(ReadyState::Complete);
+        assert_eq!(doc.ready_state(), ReadyState::Complete);
+
+        doc.set_scripting_enabled(false);
+        assert!(!doc.scripting_enabled());
+    }
+
+    #[test]
+    fn add_detached_node_does_not_mark_dirty() {
+        let mut doc = Document::new();
+        doc.dirty = false;
+        let id = doc.add_detached_node(super::Node::Element(super::ElementData::new(
+            super::LocalName::new("span"),
+        )));
+        assert!(
+            doc.nodes.get(id).is_some(),
+            "the node is inserted into the arena"
+        );
+        assert!(
+            !doc.dirty,
+            "a detached node is invisible until appended: creation must not mark dirty"
+        );
+        assert!(
+            !doc.id_map.contains_key("span"),
+            "createElement'd nodes carry no attributes; the id map is untouched"
+        );
+    }
 }

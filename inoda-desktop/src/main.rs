@@ -14,8 +14,34 @@
 //! URLs only; anything it cannot resolve completes as a failure), and
 //! rendering waits for the stylesheet set to settle. Stylesheets are fetched
 //! but not yet applied (2.11 — only inline `<style>` applies, so pages still
-//! render as unstyled flow on white) and scripts are fetched but not
-//! executed (1.9).
+//! render as unstyled flow on white).
+//!
+//! Task 1.9a attaches the first script runtime to the pipeline: after parse,
+//! when scripting is on and the document actually contains `<script>`
+//! elements, the shell sets the document URL and calls `JsEngine::attach`
+//! (executing inline scripts, then the DOMContentLoaded/load dispatches)
+//! before discovery, so script mutations flow through the standard style ->
+//! layout -> render path. Script-less pages and `--no-script` never allocate
+//! the runtime (no QuickJS runtime — a real RAM win on target, per the
+//! locked resource-first policy). An attach failure degrades to the
+//! no-runtime rendering path (logged through the console sink; the document
+//! is still readable). `--no-script` (scripting on by default; cohort C
+//! needs scripts) also threads the html5ever scripting flag so `<noscript>`
+//! content parses and renders as elements. The runtime integration:
+//! `pump()` runs each frame so `setTimeout` works; left-clicks dispatch JS
+//! `click` events alongside the `InputHal::pointer` focus path (click
+//! tier-merge; keyboard stays engine-state-only, 1.10); the shell's
+//! `NavigationHal` implementation only enqueues (`location.reload`/`assign`/
+//! href-set), and the window loop drains the queue between frames (pinned
+//! order: input -> pump() timers -> drain navigation -> draw), with reload
+//! re-rendering at scroll 0 (a fresh document; restoration is 5.28). A
+//! boot-time navigation is drained by the loop before the first meaningful
+//! frame (one extra rebuild — acceptable). Headless paths (`--screenshot`,
+//! `--dump-*`) attach the runtime too when scripting is on and scripts
+//! exist, executing scripts before dumping/rendering — but they pump no
+//! timers and drain no navigation: a one-shot capture neither advances
+//! timers nor performs navigation, and a script navigating during headless
+//! attach enqueues into a queue nothing drains.
 //!
 //! Task 1.7 wires document scrolling: the mouse wheel, PageUp/PageDown, and
 //! the Up/Down arrows funnel through `InputHal::scroll` with shell-computed
@@ -51,8 +77,8 @@
 //! reaches the engine, and after input processing the shell re-runs the
 //! style -> layout -> draw pipeline when `Document::dirty` is set (the same
 //! full pipeline as a resize). Focus state changes repaint, but no focus
-//! ring paints yet (2.4/2.5), and without a script runtime (1.9) no JS
-//! listeners can fire from input -- focus/traversal work engine-side.
+//! ring paints yet (2.4/2.5); since task 1.9a a click additionally
+//! dispatches a JS `click` event when a runtime is attached.
 //!
 //! `--render-test <png>` (task 0.5) renders a fixed rect+glyph sample to PNG.
 //! `--dump-dom <file.html>` (task 0.7) serializes the parsed arena as indented,
@@ -101,6 +127,80 @@ const LOGICAL_H: usize = 320;
 const SCALE: usize = 2;
 const FPS_TARGET: usize = 60;
 const LOADING_FRAMES: usize = 120;
+
+/// A queued navigation request (plan task 1.9a). The shell's
+/// `NavigationHal` implementation only enqueues (the pinned re-entrancy
+/// rule: no pipeline work inside JS execution); the interactive loop drains
+/// between frames (order: input -> `pump()` timers -> drain -> draw).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavigationRequest {
+    Reload,
+    Assign(String),
+}
+
+/// The shell's `NavigationHal` implementation (plan task 1.9a): callbacks
+/// only enqueue into the shared pending cell and return immediately. A
+/// queued reload resolves to whatever document is current at drain time
+/// (an assign queued first wins) — the shell's `PageRenderState` owns the
+/// current-path cell and reads it in `resolve_navigation`, so the impl
+/// carries only the queue. Assign's URL is treated as a file path by the
+/// desktop shell (missing path -> the 0.4 error page; the same path is a
+/// normal reload, no dedup in v1). Reload loads a fresh document, so scroll
+/// resets to 0 (restoration is plan task 5.28).
+struct ShellNavigation {
+    pending: Rc<RefCell<Option<NavigationRequest>>>,
+}
+
+impl inoda_core::hal::NavigationHal for ShellNavigation {
+    fn reload(&mut self) {
+        *self.pending.borrow_mut() = Some(NavigationRequest::Reload);
+    }
+
+    fn assign(&mut self, url: &str) {
+        *self.pending.borrow_mut() = Some(NavigationRequest::Assign(url.to_string()));
+    }
+}
+
+/// Cheap post-parse walk (plan task 1.9a): whether the document contains
+/// any `<script>` element at all. Script-less pages never allocate the
+/// runtime — no scripts means no dynamic insertion, so the DOMContentLoaded/
+/// load dispatches would be meaningless — which keeps the committed goldens
+/// and most cohort-A pages on the exact pre-1.9a no-runtime path.
+fn document_has_script_elements(document: &inoda_core::dom::Document) -> bool {
+    document.nodes.iter().any(|(_, node)| {
+        matches!(
+            node,
+            inoda_core::dom::Node::Element(data) if &*data.tag_name == "script"
+        )
+    })
+}
+
+/// A loaded document plus its optional script runtime (plan task 1.9a).
+struct LoadedDocument {
+    /// The live document. When the runtime attached, this is the engine's
+    /// own `Rc` (the shell clones `engine.document`); otherwise the plain
+    /// parsed document. Both share one `Rc<RefCell<Document>>` ownership
+    /// shape.
+    document: Rc<RefCell<inoda_core::dom::Document>>,
+    /// The script runtime when one attached (scripting on AND the document
+    /// contains script elements). None on the no-runtime path: scripting
+    /// off (`--no-script`), a script-less page, or a degraded attach.
+    engine: Option<inoda_core::js::JsEngine>,
+    /// Shared pending-navigation cell with the shell's `NavigationHal`
+    /// impl. Always present; headless paths never drain it (a one-shot
+    /// capture neither advances timers nor performs navigation).
+    pending_navigation: Rc<RefCell<Option<NavigationRequest>>>,
+    /// The current document path, shared with the `NavigationHal` impl so a
+    /// queued reload resolves to the current path at drain time.
+    current_path: Rc<RefCell<String>>,
+    load: LoadStats,
+}
+
+/// True when the runtime should attach (plan task 1.9a): scripting on and
+/// the parsed document actually contains script elements.
+fn should_attach_runtime(document: &inoda_core::dom::Document, scripting: bool) -> bool {
+    scripting && document_has_script_elements(document)
+}
 
 /// Scroll step constants (plan task 1.7): one wheel notch and one line-scroll
 /// (arrow key) step move the document by the same pinned 40 px; PageUp/
@@ -455,6 +555,11 @@ struct PageRenderStats {
     dom_est_bytes: usize,
     stored_resource_bytes: usize,
     taffy_est_bytes: usize,
+    /// Whether the task-1.9a runtime attached for this load (scripting on
+    /// and the document contains script elements). Reported truthfully by
+    /// `--mem`; the QuickJS heap figure stays zero until a heap API is
+    /// wired (1.16 owns memory limits).
+    js_runtime_present: bool,
     rss_bytes: Option<u64>,
     peak_rss_bytes: Option<u64>,
 }
@@ -465,31 +570,75 @@ impl PageRenderStats {
     }
 }
 
-/// Load a document through the task-1.26 settle boundary:
-/// read file -> parse -> `discover_resources(&loader)` -> deliver queued
+/// Load a document through the task-1.26 settle boundary plus the task-1.9a
+/// runtime attach:
+/// read file -> parse (scripting flag known) -> [attach runtime + execute
+/// inline scripts] -> `discover_resources(&loader)` -> deliver queued
 /// completions -> (stylesheet set settled) -> style.
 ///
-/// The `Document` lives in an `Rc<RefCell<Document>>` (headless commands use
-/// a local one and settle before rendering; the interactive loop keeps it
-/// across frames for later tasks). The file loader completes every discovered
-/// request before this returns, so the stylesheet set is settled — a failure
-/// settles too (fail-open, rendered unstyled). The fetched CSS is stored but
-/// not applied until task 2.11; scripts (1.9) and images (4.x) only store.
-fn load_settled_document(path: &str) -> Result<(Rc<RefCell<inoda_core::dom::Document>>, LoadStats), String>
-{
+/// The runtime attaches only when scripting is on AND the parsed document
+/// actually contains script elements; script-less pages and `--no-script`
+/// never allocate it (a real RAM win on target). When it attaches, the shell
+/// sets the document URL before `JsEngine::attach` (so boot scripts observe
+/// `location.href`) and clones the engine's own document from there on. An
+/// attach failure (`Err`: runtime/context init) degrades, never fails the
+/// page: the error is logged through the console sink and the file is
+/// re-parsed onto the no-runtime rendering path — the document is still
+/// readable without scripts, and the failure happened before any script
+/// executed, so the fresh parse is semantically identical (the corpus
+/// degradation lesson: a broken script layer must not take the page down).
+///
+/// The `Document` lives in an `Rc<RefCell<Document>>` in both cases
+/// (headless commands use a local one and settle before rendering; the
+/// interactive loop keeps it across frames). The file loader completes every
+/// discovered request before this returns, so the stylesheet set is settled
+/// — a failure settles too (fail-open, rendered unstyled). The fetched CSS
+/// is stored but not applied until task 2.11; script bytes are stored for
+/// 1.9b (external scripts are skipped silently in 1.9a) and images (4.x)
+/// only store.
+fn load_document(path: &str, scripting: bool) -> Result<LoadedDocument, String> {
     let read_started = Instant::now();
     let html_text = std::fs::read_to_string(path)
         .map_err(|error| format!("could not read {path}: {error}"))?;
     let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
 
     let parse_started = Instant::now();
-    let document = inoda_core::html::parse_html(&html_text);
+    let mut document = if scripting {
+        inoda_core::html::parse_html(&html_text)
+    } else {
+        inoda_core::html::parse_html_with_scripting(&html_text, false)
+    };
     let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
     let source_bytes = html_text.len();
-    let document = Rc::new(RefCell::new(document));
+
+    let pending_navigation: Rc<RefCell<Option<NavigationRequest>>> = Rc::new(RefCell::new(None));
+    let current_path: Rc<RefCell<String>> = Rc::new(RefCell::new(path.to_string()));
+
+    let (document, engine) = if should_attach_runtime(&document, scripting) {
+        document.set_url(path);
+        let navigation = Rc::new(RefCell::new(ShellNavigation {
+            pending: pending_navigation.clone(),
+        }));
+        match inoda_core::js::JsEngine::attach(document, Some(navigation)) {
+            Ok(attached) => (attached.document.clone(), Some(attached)),
+            Err(error) => {
+                println!(
+                    "[JS console.error] script runtime attach failed, rendering without \
+                     scripts: {error}"
+                );
+                (
+                    Rc::new(RefCell::new(inoda_core::html::parse_html(&html_text))),
+                    None,
+                )
+            }
+        }
+    } else {
+        (Rc::new(RefCell::new(document)), None)
+    };
 
     // Discovery borrows the document mutably; the loader queues during
-    // request() and every completion lands after discovery returns.
+    // request() and every completion lands after discovery returns. The
+    // engine (when attached) shares the same Rc and runs no code here.
     let resources_started = Instant::now();
     let loader = FileResourceLoader::for_document(path);
     {
@@ -513,9 +662,12 @@ fn load_settled_document(path: &str) -> Result<(Rc<RefCell<inoda_core::dom::Docu
     }
     let style_ms = style_started.elapsed().as_secs_f64() * 1000.0;
 
-    Ok((
+    Ok(LoadedDocument {
         document,
-        LoadStats {
+        engine,
+        pending_navigation,
+        current_path,
+        load: LoadStats {
             parse: ParseStats {
                 source_bytes,
                 read_ms,
@@ -524,33 +676,44 @@ fn load_settled_document(path: &str) -> Result<(Rc<RefCell<inoda_core::dom::Docu
             resources_ms,
             style_ms,
         },
-    ))
+    })
 }
 
-/// Task 0.6 end-to-end wiring: file -> parse -> discover -> settle -> style ->
-/// layout -> draw.
+/// Task 0.6 end-to-end wiring: file -> parse -> [runtime attach + inline
+/// scripts] -> discover -> settle -> style -> layout -> draw (headless;
+/// no timers are pumped and no navigation is drained in single-shot mode).
 ///
 /// Since task 1.26 external stylesheet/script/image URLs are fetched through
 /// the engine's asynchronous ResourceLoader and rendering waits for the
 /// stylesheet set to settle; the fetched CSS is stored but not applied until
-/// task 2.11 and scripts stay unexecuted (1.9), so only inline `<style>`
-/// rules apply via the document's own stylesheet. The shell paints the white
-/// canvas base because the engine draws only explicit backgrounds — the
-/// browser-default page background is host-side, like the window and event
-/// loop themselves.
-fn render_page(path: &str) -> Result<Pixmap, String> {
-    render_page_detailed(path, None, false).map(|(pixmap, _)| pixmap)
+/// task 2.11. Since task 1.9a inline scripts execute during the load (see
+/// `load_document`) when scripting is on and scripts exist; external script
+/// bytes stay stored for 1.9b. The shell paints the white canvas base
+/// because the engine draws only explicit backgrounds — the browser-default
+/// page background is host-side, like the window and event loop themselves.
+fn render_page(path: &str, scripting: bool) -> Result<Pixmap, String> {
+    render_page_detailed(path, None, false, scripting).map(|(pixmap, _)| pixmap)
 }
 
-fn render_page_at_viewport(path: &str, viewport: Viewport) -> Result<Pixmap, String> {
-    render_page_detailed_with_viewport(path, None, viewport, false, None).map(|(pixmap, _)| pixmap)
+fn render_page_at_viewport(
+    path: &str,
+    viewport: Viewport,
+    scripting: bool,
+) -> Result<Pixmap, String> {
+    render_page_detailed_with_viewport(path, None, viewport, false, None, scripting)
+        .map(|(pixmap, _)| pixmap)
 }
 
 /// Headless render at an explicit scroll offset (the `--screenshot --scroll-y`
 /// knob, task 1.7). The offset goes through the engine's clamping `scroll_to`,
 /// so out-of-range values clamp to the document's real scrollable range.
-fn render_page_at_scroll(path: &str, viewport: Viewport, scroll_y: f32) -> Result<Pixmap, String> {
-    render_page_detailed_with_viewport(path, None, viewport, false, Some(scroll_y))
+fn render_page_at_scroll(
+    path: &str,
+    viewport: Viewport,
+    scroll_y: f32,
+    scripting: bool,
+) -> Result<Pixmap, String> {
+    render_page_detailed_with_viewport(path, None, viewport, false, Some(scroll_y), scripting)
         .map(|(pixmap, _)| pixmap)
 }
 
@@ -558,8 +721,16 @@ fn render_page_detailed(
     path: &str,
     shared_fonts: Option<Rc<RefCell<FontSystem>>>,
     collect_memory: bool,
+    scripting: bool,
 ) -> Result<(Pixmap, PageRenderStats), String> {
-    render_page_detailed_with_viewport(path, shared_fonts, Viewport::default(), collect_memory, None)
+    render_page_detailed_with_viewport(
+        path,
+        shared_fonts,
+        Viewport::default(),
+        collect_memory,
+        None,
+        scripting,
+    )
 }
 
 fn render_page_detailed_with_viewport(
@@ -568,9 +739,15 @@ fn render_page_detailed_with_viewport(
     viewport: Viewport,
     collect_memory: bool,
     scroll_y: Option<f32>,
+    scripting: bool,
 ) -> Result<(Pixmap, PageRenderStats), String> {
     let pipeline_started = Instant::now();
-    let (document, load) = load_settled_document(path)?;
+    let loaded = load_document(path, scripting)?;
+    let js_runtime_present = loaded.engine.is_some();
+    // The runtime (when attached) is dropped here: scripts already executed
+    // during the load, and a one-shot capture pumps no timers and drains no
+    // navigation. The document stays alive through its own Rc.
+    let LoadedDocument { document, load, .. } = loaded;
     let mut doc = document.borrow_mut();
     inoda_core::hal::HostHal::set_viewport(&mut *doc, viewport.width, viewport.height)
         .map_err(|error| format!("could not set viewport: {error}"))?;
@@ -657,6 +834,7 @@ fn render_page_detailed_with_viewport(
         } else {
             0
         },
+        js_runtime_present,
         rss_bytes: memory.rss_bytes,
         peak_rss_bytes: memory.peak_rss_bytes,
     };
@@ -675,20 +853,56 @@ struct PageRenderState {
     /// changes through those paths (the invariant that keeps the draw-only
     /// scroll path correct; 2.x tasks must preserve it).
     root_taffy: Option<taffy::NodeId>,
+    /// The script runtime when one attached (task 1.9a); None keeps the page
+    /// on the no-runtime path (no pump, no JS click dispatch). The engine
+    /// holds its own clone of the same `Rc<RefCell<Document>>` the shell
+    /// keeps, so script mutations and engine-side state stay one document.
+    engine: Option<inoda_core::js::JsEngine>,
+    /// Shared pending-navigation cell with the shell's `NavigationHal` impl
+    /// (task 1.9a): the callbacks only enqueue, and the window loop drains
+    /// between frames (input -> pump() timers -> drain -> draw).
+    pending_navigation: Rc<RefCell<Option<NavigationRequest>>>,
+    /// The current document path, shared with the `NavigationHal` impl so a
+    /// queued reload resolves to the current path at drain time.
+    current_path: Rc<RefCell<String>>,
+    /// The scripting permission this page loaded with (a drained
+    /// reload/assign re-loads with the same flag).
+    scripting: bool,
 }
 
 impl PageRenderState {
-    /// Stages up to the settle boundary: read -> parse -> discover -> deliver
-    /// (settle) -> style. Layout and drawing happen in `render`, after the
-    /// stylesheet set has settled.
-    fn load(path: &str) -> Result<Self, String> {
-        let (document, _) = load_settled_document(path)?;
+    /// Stages up to the settle boundary, attaching the runtime when the
+    /// document is scripted (task 1.9a): read -> parse -> [attach + inline
+    /// scripts] -> discover -> deliver (settle) -> style. Layout and drawing
+    /// happen in `render`, after the stylesheet set has settled.
+    fn load_with_scripting(path: &str, scripting: bool) -> Result<Self, String> {
+        let loaded = load_document(path, scripting)?;
         Ok(Self {
-            document,
+            document: loaded.document,
             fonts: Rc::new(RefCell::new(fonts::bundled_font_system())),
             buffers: HashMap::new(),
             root_taffy: None,
+            engine: loaded.engine,
+            pending_navigation: loaded.pending_navigation,
+            current_path: loaded.current_path,
+            scripting,
         })
+    }
+
+    /// Takes the pending navigation request out of the shared queue, if any
+    /// (task 1.9a). Called once per frame after input and pump.
+    fn take_pending_navigation(&self) -> Option<NavigationRequest> {
+        self.pending_navigation.borrow_mut().take()
+    }
+
+    /// Resolves a taken request to the (path, scripting) pair to load:
+    /// reload re-loads whatever document is current at drain time; assign
+    /// loads the requested URL (a file path for the desktop shell).
+    fn resolve_navigation(&self, request: &NavigationRequest) -> (String, bool) {
+        match request {
+            NavigationRequest::Reload => (self.current_path.borrow().clone(), self.scripting),
+            NavigationRequest::Assign(url) => (url.clone(), self.scripting),
+        }
     }
 
     fn render(&mut self, viewport: Viewport) -> Result<Pixmap, String> {
@@ -826,13 +1040,13 @@ fn save_screenshot(pixmap: &Pixmap, output: &str) -> Result<(), String> {
 
 const PERF_STEADY_STATE_BUDGET: Duration = Duration::from_millis(2_000);
 
-fn run_perf(path: &str) -> Result<String, String> {
+fn run_perf(path: &str, scripting: bool) -> Result<String, String> {
     let font_init_started = Instant::now();
     let shared_fonts = Rc::new(RefCell::new(fonts::bundled_font_system()));
     let font_init_ms = font_init_started.elapsed().as_secs_f64() * 1000.0;
 
     let (_warm_pixmap, mut warm_stats) =
-        render_page_detailed(path, Some(shared_fonts.clone()), false)?;
+        render_page_detailed(path, Some(shared_fonts.clone()), false, scripting)?;
     warm_stats.font_init_ms = font_init_ms;
     warm_stats.total_ms += font_init_ms;
 
@@ -843,7 +1057,7 @@ fn run_perf(path: &str) -> Result<String, String> {
     let steady_started = Instant::now();
     let mut runs = 0_u64;
     loop {
-        let (_pixmap, _) = render_page_detailed(path, Some(shared_fonts.clone()), false)?;
+        let (_pixmap, _) = render_page_detailed(path, Some(shared_fonts.clone()), false, scripting)?;
         runs += 1;
         if steady_started.elapsed() >= PERF_STEADY_STATE_BUDGET {
             break;
@@ -886,10 +1100,10 @@ fn run_perf(path: &str) -> Result<String, String> {
     ))
 }
 
-fn run_mem(path: &str) -> Result<String, String> {
+fn run_mem(path: &str, scripting: bool) -> Result<String, String> {
     // Keep the rendered pixmap alive while reporting the sample taken at the
     // end of the pipeline, when the DOM, text buffers, and backend were alive.
-    let (_pixmap, stats) = render_page_detailed(path, None, true)?;
+    let (_pixmap, stats) = render_page_detailed(path, None, true, scripting)?;
     let rss = stats
         .rss_bytes
         .map(|value| value.to_string())
@@ -902,13 +1116,14 @@ fn run_mem(path: &str) -> Result<String, String> {
         concat!(
             "{{\"dom_est_bytes\":{},\"stored_resource_bytes\":{},\"taffy_est_bytes\":{},",
             "\"glyph_cache_bytes\":{},",
-            "\"js_heap_bytes\":0,\"js_runtime_present\":false,\"rss_bytes\":{},",
+            "\"js_heap_bytes\":0,\"js_runtime_present\":{},\"rss_bytes\":{},",
             "\"peak_rss_bytes\":{}}}\n"
         ),
         stats.dom_est_bytes,
         stats.stored_resource_bytes,
         stats.taffy_est_bytes,
         stats.glyph_cache_estimate_bytes,
+        stats.js_runtime_present,
         rss,
         peak_rss,
     ))
@@ -1002,8 +1217,8 @@ enum Screen {
     },
 }
 
-fn load_page_screen(path: &str, viewport: Viewport) -> Screen {
-    match PageRenderState::load(path).and_then(|mut state| {
+fn load_page_screen_with_scripting(path: &str, viewport: Viewport, scripting: bool) -> Screen {
+    match PageRenderState::load_with_scripting(path, scripting).and_then(|mut state| {
         state
             .render(viewport)
             .map(|pixmap| (state, pixmap))
@@ -1144,16 +1359,47 @@ fn run_window(mut screen: Screen) {
                     if let Some((window_x, window_y)) =
                         window.get_unscaled_mouse_pos(MouseMode::Clamp)
                     {
-                        let mut doc = state.document.borrow_mut();
-                        InputHal::pointer(
-                            &mut *doc,
-                            window_x / SCALE as f32,
-                            window_y / SCALE as f32,
-                            modifiers,
-                        );
+                        let x = window_x / SCALE as f32;
+                        let y = window_y / SCALE as f32;
+                        {
+                            let mut doc = state.document.borrow_mut();
+                            InputHal::pointer(&mut *doc, x, y, modifiers);
+                        }
+                        // Click tier-merge (task 1.9a): the pointer entry
+                        // keeps its focus behavior; a click additionally
+                        // dispatches a JS click event in the same view
+                        // coordinates when a runtime is attached (the engine
+                        // translates by the scroll offset internally).
+                        // Listeners may mutate the DOM (the dirty check
+                        // below re-renders) or enqueue navigation.
+                        if let Some(engine) = &state.engine {
+                            let _ = engine.dispatch_click(x, y);
+                        }
                     }
                 }
                 prev_mouse_down = mouse_down;
+
+                // Pump the timer queue (task 1.9a): timers already exist
+                // engine-side, but without this call setTimeout is dead in
+                // the shell and chat-app scenarios can't progress. Fired
+                // callbacks may mutate the DOM or enqueue navigation (both
+                // handled below).
+                if let Some(engine) = &state.engine {
+                    engine.pump();
+                }
+
+                // Navigation drain (task 1.9a, pinned order: input -> pump()
+                // timers -> drain -> draw): the callbacks only enqueued, so
+                // the drain happens here, outside JS execution. The request
+                // is resolved now but the screen swap lands after this
+                // frame's page section (the fresh page loads with its
+                // initial render and is blitted below).
+                let pending_navigation = state
+                    .take_pending_navigation()
+                    .map(|request| {
+                        let (path, scripting) = state.resolve_navigation(&request);
+                        (path, scripting, *viewport)
+                    });
 
                 // Scroll re-present (task 1.7): a view transform never marks
                 // `Document::dirty`, so a changed offset repaints through the
@@ -1165,7 +1411,10 @@ fn run_window(mut screen: Screen) {
                 let scrolled = state.document.borrow().scroll_y() != scroll_before;
 
                 // Dirty-driven re-render: focus state changes mark the
-                // document dirty (no focus ring painting yet -- 2.4/2.5).
+                // document dirty (no focus ring painting yet -- 2.4/2.5);
+                // since task 1.9a script mutations do too (the click/pump
+                // paths above), which is what makes script-driven DOM
+                // changes visible.
                 if state.document.borrow().dirty {
                     match state.rerender(*viewport) {
                         Ok(rendered) => {
@@ -1187,6 +1436,19 @@ fn run_window(mut screen: Screen) {
                 if page_dirty {
                     blit_page_2x(pixmap, &mut buf, window_size.0);
                     page_dirty = false;
+                }
+
+                // Swap in the drained navigation's replacement page, if any
+                // (task 1.9a). The new page loaded with its initial render;
+                // blit it this frame. Reload/assign load a fresh document,
+                // so scroll is 0 (restoration is 5.28); a missing assign
+                // path degrades to the 0.4 error page, and assigning the
+                // same path is a normal reload (no dedup in v1).
+                if let Some((path, scripting, viewport)) = pending_navigation {
+                    screen = load_page_screen_with_scripting(&path, viewport, scripting);
+                    if let Screen::Page { pixmap, .. } = &mut screen {
+                        blit_page_2x(pixmap, &mut buf, window_size.0);
+                    }
                 }
             } else {
                 // Settle gate (tasks 1.26 + 1.6): draw the 0.4 loading chrome
@@ -1231,12 +1493,43 @@ fn main() {
     //        inoda-desktop --perf <file.html>                   (task 0.16)
     //        inoda-desktop --mem <file.html>                    (task 0.17)
     //        inoda-desktop --viewport <WxH> [--screenshot] <file.html> [<out.png>]
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    //        [--no-script] disables scripting anywhere in the list (task 1.9a)
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // --no-script (task 1.9a): scripting is ON by default (cohort C needs
+    // scripts); the flag disables it everywhere — scripted pages load on the
+    // no-runtime path with <noscript> content rendered, and headless
+    // commands parse with the matching html5ever flag.
+    let scripting = !args.contains(&"--no-script".to_string());
+    args.retain(|arg| arg != "--no-script");
     if args.len() == 2 && args[0] == "--dump-dom" {
         return match std::fs::read_to_string(&args[1]) {
             Ok(html) => {
-                let document = inoda_core::html::parse_html(&html);
-                print!("{}", inoda_core::dom::dump_dom(&document));
+                // Headless attach (task 1.9a): execute inline scripts before
+                // dumping when scripting is on and scripts exist. A one-shot
+                // capture pumps no timers and drains no navigation.
+                let mut document = if scripting {
+                    inoda_core::html::parse_html(&html)
+                } else {
+                    inoda_core::html::parse_html_with_scripting(&html, false)
+                };
+                if should_attach_runtime(&document, scripting) {
+                    document.set_url(&args[1]);
+                    match inoda_core::js::JsEngine::attach(document, None) {
+                        Ok(engine) => {
+                            print!("{}", inoda_core::dom::dump_dom(&engine.document.borrow()));
+                        }
+                        Err(error) => {
+                            println!(
+                                "[JS console.error] script runtime attach failed, dumping \
+                                 without scripts: {error}"
+                            );
+                            let document = inoda_core::html::parse_html(&html);
+                            print!("{}", inoda_core::dom::dump_dom(&document));
+                        }
+                    }
+                } else {
+                    print!("{}", inoda_core::dom::dump_dom(&document));
+                }
             }
             Err(error) => {
                 eprintln!("could not read {}: {error}", args[1]);
@@ -1245,8 +1538,8 @@ fn main() {
         };
     }
     if args.len() == 2 && args[0] == "--dump-styles" {
-        return match load_settled_document(&args[1]) {
-            Ok((document, _)) => print!("{}", inoda_core::dom::dump_styles(&document.borrow())),
+        return match load_document(&args[1], scripting) {
+            Ok(loaded) => print!("{}", inoda_core::dom::dump_styles(&loaded.document.borrow())),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
@@ -1254,9 +1547,9 @@ fn main() {
         };
     }
     if args.len() == 2 && args[0] == "--dump-layout" {
-        return match load_settled_document(&args[1]) {
-            Ok((document, _)) => {
-                let mut document = document.borrow_mut();
+        return match load_document(&args[1], scripting) {
+            Ok(loaded) => {
+                let mut document = loaded.document.borrow_mut();
                 let mut font_system = fonts::bundled_font_system();
                 let mut buffers = HashMap::new();
                 let viewport = document.viewport();
@@ -1276,7 +1569,7 @@ fn main() {
         };
     }
     if args.len() == 2 && args[0] == "--mem" {
-        return match run_mem(&args[1]) {
+        return match run_mem(&args[1], scripting) {
             Ok(json) => print!("{json}"),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
@@ -1285,7 +1578,7 @@ fn main() {
         };
     }
     if args.len() == 2 && args[0] == "--perf" {
-        return match run_perf(&args[1]) {
+        return match run_perf(&args[1], scripting) {
             Ok(json) => print!("{json}"),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
@@ -1319,7 +1612,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        return match render_page_at_viewport(&args[3], viewport)
+        return match render_page_at_viewport(&args[3], viewport, scripting)
             .and_then(|pixmap| save_screenshot(&pixmap, &args[4]))
         {
             Ok(()) => println!("wrote {}", args[4]),
@@ -1331,7 +1624,9 @@ fn main() {
     }
     if args.len() == 3 && args[0] == "--screenshot" {
         // Task 0.10: headless pipeline run at the default 240x320 viewport.
-        return match render_page(&args[1]).and_then(|pixmap| save_screenshot(&pixmap, &args[2])) {
+        return match render_page(&args[1], scripting)
+            .and_then(|pixmap| save_screenshot(&pixmap, &args[2]))
+        {
             Ok(()) => println!("wrote {}", args[2]),
             Err(error) => {
                 eprintln!("inoda-desktop: {error}");
@@ -1350,7 +1645,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        return match render_page_at_scroll(&args[1], Viewport::default(), scroll_y)
+        return match render_page_at_scroll(&args[1], Viewport::default(), scroll_y, scripting)
             .and_then(|pixmap| save_screenshot(&pixmap, &args[2]))
         {
             Ok(()) => println!("wrote {}", args[2]),
@@ -1368,15 +1663,15 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        run_window(load_page_screen(&args[2], viewport));
+        run_window(load_page_screen_with_scripting(&args[2], viewport, scripting));
         return;
     }
 
     let screen = match args.as_slice() {
         [] => Screen::Skeleton,
-        [file] => load_page_screen(file, Viewport::default()),
+        [file] => load_page_screen_with_scripting(file, Viewport::default(), scripting),
         _ => {
-            eprintln!("usage: inoda-desktop [<file>] | --render-test <png> | --screenshot <file.html> <out.png> [--scroll-y <px>] | --viewport <WxH> [--screenshot] <file.html> [<out.png>] | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
+            eprintln!("usage: inoda-desktop [<file>] [--no-script] | --render-test <png> | --screenshot <file.html> <out.png> [--scroll-y <px>] [--no-script] | --viewport <WxH> [--screenshot] <file.html> [<out.png>] | --golden <expected.png> <actual.png> | --perf <file.html> | --mem <file.html> | --dump-dom <file.html> | --dump-styles <file.html> | --dump-layout <file.html>");
             std::process::exit(2);
         }
     };
@@ -1526,7 +1821,7 @@ mod scroll_tests {
         let path = write_scroll_fixture("equivalence");
         let viewport = Viewport::default();
         let mut state =
-            PageRenderState::load(path.to_str().expect("utf8 path")).expect("load fixture");
+            PageRenderState::load_with_scripting(path.to_str().expect("utf8 path"), true).expect("load fixture");
         let initial = state.render(viewport).expect("initial render");
 
         // Scroll through the real input entry; the full path re-renders at
@@ -1552,11 +1847,11 @@ mod scroll_tests {
     fn scroll_offset_translates_the_captured_view_by_the_px_amount() {
         let path = write_scroll_fixture("translate");
         let viewport = Viewport::default();
-        let at_0 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 0.0)
+        let at_0 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 0.0, true)
             .expect("render at scroll 0");
-        let at_200 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 200.0)
+        let at_200 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 200.0, true)
             .expect("render at scroll 200");
-        let at_400 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 400.0)
+        let at_400 = render_page_at_scroll(&path.to_str().unwrap(), viewport, 400.0, true)
             .expect("render at scroll 400");
 
         let width = at_400.width() as usize;
@@ -1598,7 +1893,8 @@ mod scroll_tests {
         // The knob routes through the engine's clamping scroll_to, so an
         // overflowing offset lands on max_scroll_y.
         let mut state =
-            PageRenderState::load(path.to_str().expect("utf8 path")).expect("load");
+            PageRenderState::load_with_scripting(path.to_str().expect("utf8 path"), true)
+                .expect("load");
         state.render(viewport).expect("render");
         {
             let mut doc = state.document.borrow_mut();
@@ -1618,13 +1914,525 @@ mod scroll_tests {
         let path = write_scroll_fixture("retained");
         let viewport = Viewport::default();
         let mut state =
-            PageRenderState::load(path.to_str().expect("utf8 path")).expect("load");
+            PageRenderState::load_with_scripting(path.to_str().expect("utf8 path"), true)
+                .expect("load");
         let initial = state.render(viewport).expect("initial render");
         InputHal::scroll(&mut *state.document.borrow_mut(), 100.0);
         let represented = state.represent(viewport).expect("represent");
         let rerendered = state.rerender(viewport).expect("rerender after represent");
         assert_eq!(rerendered.data(), represented.data());
         assert_ne!(initial.data(), represented.data());
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::{
+        document_has_script_elements, load_document, load_page_screen_with_scripting,
+        NavigationRequest, PageRenderState, Screen, Viewport,
+    };
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Writes a fixture into the shared temp scratch dir with a unique name
+    /// per call site (tests run in parallel; cargo cleans nothing here, and
+    /// each test removes its own file).
+    fn write_fixture(name: &str, html: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join("inoda-desktop-runtime-tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!(
+            "{name}-{}-{}.html",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, html).expect("write fixture");
+        path
+    }
+
+    fn tall_body(marker: &str) -> String {
+        let mut words = String::new();
+        for _ in 0..200 {
+            words.push_str("lorem ipsum ");
+        }
+        format!(
+            "<html><body><div style=\"height:500px\">spacer</div>\
+             <p id=\"{marker}\">target</p><p>{words}</p>\
+             <script>globalThis.__booted = 1;</script></body></html>"
+        )
+    }
+
+    fn as_page(screen: Screen) -> PageRenderState {
+        match screen {
+            Screen::Page { state, .. } => state,
+            Screen::LoadError => panic!("expected a loaded page, got the error screen"),
+            Screen::Skeleton => panic!("expected a loaded page, got the skeleton"),
+        }
+    }
+
+    #[test]
+    fn script_less_pages_never_allocate_the_runtime() {
+        let path = write_fixture("plain", "<html><body><p>plain</p></body></html>");
+        let loaded = load_document(path.to_str().expect("utf8"), true).expect("load");
+        assert!(
+            loaded.engine.is_none(),
+            "a script-less page must stay on the no-runtime path"
+        );
+        assert!(
+            !document_has_script_elements(&loaded.document.borrow()),
+            "the detector must agree"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scripted_pages_execute_inline_scripts_during_load() {
+        let path = write_fixture(
+            "scripted",
+            "<html><body><p id=\"x\">x</p>\
+             <script>document.getElementById('x').setAttribute('data-boot', 'ran');</script>\
+             </body></html>",
+        );
+        let loaded = load_document(path.to_str().expect("utf8"), true).expect("load");
+        let engine = loaded.engine.expect("the runtime must attach");
+        assert!(
+            loaded.document.borrow().dirty,
+            "the script mutation marks the document dirty (content changed)"
+        );
+        // The script ran before load returned, so styles computed after it
+        // already see the mutated document; the attribute proves execution.
+        let doc = loaded.document.borrow();
+        let x = *doc.id_map.get("x").expect("x id");
+        let has_flag = match doc.nodes.get(x) {
+            Some(inoda_core::dom::Node::Element(data)) => data
+                .attributes
+                .iter()
+                .any(|(key, value)| key == "data-boot" && value == "ran"),
+            _ => false,
+        };
+        assert!(has_flag, "the inline script must have executed");
+        assert!(engine.boot_script_errors.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn drained_reload_rerenders_at_scroll_zero() {
+        let path = write_fixture("reload", &tall_body("b"));
+        let screen = load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        );
+        let state = as_page(screen);
+        {
+            let mut doc = state.document.borrow_mut();
+            doc.scroll_to(150.0);
+            assert_eq!(doc.scroll_y(), 150.0, "fixture must scroll for the test");
+        }
+
+        // A script (or the user) enqueues a reload through the real JS ->
+        // native -> NavigationHal -> queue path.
+        let engine = state.engine.as_ref().expect("runtime");
+        engine.execute_script("location.reload();").expect("reload");
+
+        let request = state.take_pending_navigation().expect("queued reload");
+        assert_eq!(request, NavigationRequest::Reload);
+        let (path_string, scripting) = state.resolve_navigation(&request);
+        assert_eq!(scripting, true);
+        let reloaded = as_page(load_page_screen_with_scripting(
+            &path_string,
+            Viewport::default(),
+            scripting,
+        ));
+        assert_eq!(
+            reloaded.document.borrow().scroll_y(),
+            0.0,
+            "reload loads a fresh document: scroll resets to 0 (restoration is 5.28)"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn drained_assign_swaps_the_page() {
+        let path_a = write_fixture(
+            "assign-a",
+            "<html><body><p id=\"page-a\">A</p><script>globalThis.__booted = 1;</script></body></html>",
+        );
+        let path_b = write_fixture(
+            "assign-b",
+            "<html><body><p id=\"page-b\">B</p></body></html>",
+        );
+        let screen = load_page_screen_with_scripting(
+            path_a.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        );
+        let state = as_page(screen);
+        {
+            let doc = state.document.borrow();
+            assert!(
+                doc.id_map.contains_key("page-a"),
+                "fixture A loaded"
+            );
+        }
+
+        // A click listener navigates (chat-app error-recovery shape): the
+        // enqueued assign is drained by the loop and loads the target path.
+        let engine = state.engine.as_ref().expect("runtime");
+        let target = path_b.to_str().expect("utf8").replace('\\', "/");
+        engine
+            .execute_script(&format!("location.assign('{target}');"))
+            .expect("assign");
+
+        let request = state.take_pending_navigation().expect("queued assign");
+        let (path_string, scripting) = state.resolve_navigation(&request);
+        assert_eq!(request, NavigationRequest::Assign(target.clone()));
+        assert_eq!(path_string, target);
+        let swapped = as_page(load_page_screen_with_scripting(
+            &path_string,
+            Viewport::default(),
+            scripting,
+        ));
+        {
+            let doc = swapped.document.borrow();
+            assert!(
+                doc.id_map.contains_key("page-b"),
+                "the drained assign must load the assigned page"
+            );
+            assert!(
+                !doc.id_map.contains_key("page-a"),
+                "the previous page must be gone"
+            );
+        }
+        let _ = std::fs::remove_file(path_a);
+        let _ = std::fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn drained_assign_same_path_reloads_without_dedup() {
+        let path = write_fixture(
+            "assign-same",
+            "<html><body><p id=\"x\">x</p>\
+             <script>window.addEventListener('DOMContentLoaded', function() {\
+                document.appendChild(document._documentRootRaw(), document.createElement('div'));\
+             });</script></body></html>",
+        );
+        let screen = load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        );
+        let state = as_page(screen);
+        let node_count = state.document.borrow().nodes.len();
+
+        // Assigning the same path is a normal reload (no dedup in v1): the
+        // drained load rebuilds a fresh document, so the boot-time mutation
+        // is gone again.
+        let engine = state.engine.as_ref().expect("runtime");
+        let current = state.current_path.borrow().clone();
+        engine
+            .execute_script(&format!("location.assign('{}');", current.replace('\\', "/")))
+            .expect("assign same path");
+
+        let request = state.take_pending_navigation().expect("queued assign");
+        let (path_string, scripting) = state.resolve_navigation(&request);
+        let reloaded = as_page(load_page_screen_with_scripting(
+            &path_string,
+            Viewport::default(),
+            scripting,
+        ));
+        assert_eq!(
+            reloaded.document.borrow().nodes.len(),
+            node_count,
+            "assign-same-path must reload a fresh document"
+        );
+        assert!(
+            reloaded.engine.is_some(),
+            "the reloaded scripted page re-attaches a runtime"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn navigation_enqueues_from_a_click_listener_and_a_timer() {
+        let path_a = write_fixture(
+            "nav-src",
+            "<html><body><p id=\"b\">hit</p></body></html>",
+        );
+        let path_b = write_fixture(
+            "nav-dst",
+            "<html><body><p id=\"dst\">B</p></body></html>",
+        );
+
+        // A click listener enqueues an assign (the re-entrancy rule: enqueue
+        // and return; nothing loads inside the click dispatch).
+        let scripted = write_fixture(
+            "nav-click",
+            &format!(
+                "<html><body><p id=\"b\">hit</p></body>\
+                 <script>document.getElementById('b').addEventListener('click', function() {{\
+                    location.assign('{}');\
+                 }});</script></html>",
+                path_b.to_str().expect("utf8").replace('\\', "/")
+            ),
+        );
+        let screen = load_page_screen_with_scripting(
+            scripted.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        );
+        let state = as_page(screen);
+        let (cx, cy) = {
+            let doc = state.document.borrow();
+            let p_id = *doc.id_map.get("b").expect("p id");
+            let p_taffy = match doc.nodes.get(p_id) {
+                Some(inoda_core::dom::Node::Element(data)) => {
+                    data.taffy_node.expect("p taffy node")
+                }
+                _ => panic!("p is not an element"),
+            };
+            let layout = doc.taffy_tree.layout(p_taffy).expect("p layout");
+            (
+                layout.location.x + layout.size.width / 2.0,
+                layout.location.y + layout.size.height / 2.0,
+            )
+        };
+        let engine = state.engine.as_ref().expect("runtime");
+        engine.dispatch_click(cx, cy).expect("click");
+        let request = state.take_pending_navigation().expect("click enqueued");
+        assert!(matches!(request, NavigationRequest::Assign(_)));
+        assert!(
+            state.take_pending_navigation().is_none(),
+            "the queue drains once"
+        );
+
+        // A timer enqueues a reload: pump() fires the due timer, whose
+        // callback only enqueues.
+        engine
+            .execute_script("setTimeout(function() { location.reload(); }, 0);")
+            .expect("schedule timer");
+        assert!(
+            state.take_pending_navigation().is_none(),
+            "the timer must not have fired before pump()"
+        );
+        engine.pump();
+        let request = state.take_pending_navigation().expect("timer enqueued");
+        assert_eq!(request, NavigationRequest::Reload);
+        let _ = std::fs::remove_file(path_a);
+        let _ = std::fs::remove_file(path_b);
+        let _ = std::fs::remove_file(scripted);
+    }
+
+    #[test]
+    fn click_dispatch_end_to_end_mutations_rerender() {
+        let path = write_fixture(
+            "click-e2e",
+            "<html><body><p id=\"b\" style=\"background-color: #ffffff\">hit</p></body>\
+             <script>document.getElementById('b').addEventListener('click', function() {\
+                this.setAttribute('style', 'background-color: #ff0000');\
+                document.appendChild(document._documentRootRaw(), document.createElement('div'));\
+             });</script></html>",
+        );
+        let viewport = Viewport::default();
+        let screen = load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            viewport,
+            true,
+        );
+        let mut state = as_page(screen);
+        let initial = state.render(viewport).expect("initial render");
+
+        // Click at the paragraph's box center (scroll 0: view == document
+        // coordinates). Clear the load-time dirty flag first (parse +
+        // boot-script mutations mark it; the shell's first frame consumes
+        // it) so the click's dirty-marking is what this test observes.
+        let (cx, cy) = {
+            let doc = state.document.borrow();
+            let p_id = *doc.id_map.get("b").expect("p id");
+            let p_taffy = match doc.nodes.get(p_id) {
+                Some(inoda_core::dom::Node::Element(data)) => {
+                    data.taffy_node.expect("p taffy node")
+                }
+                _ => panic!("p is not an element"),
+            };
+            let layout = doc.taffy_tree.layout(p_taffy).expect("p layout");
+            (
+                layout.location.x + layout.size.width / 2.0,
+                layout.location.y + layout.size.height / 2.0,
+            )
+        };
+        state.document.borrow_mut().dirty = false;
+        let node_count_before = state.document.borrow().nodes.len();
+        state
+            .engine
+            .as_ref()
+            .expect("runtime")
+            .dispatch_click(cx, cy)
+            .expect("click");
+
+        // The listener mutated the DOM (setAttribute + appendChild): the
+        // dirty flag routes through the standard content-dirt re-render.
+        assert!(state.document.borrow().dirty);
+        assert_eq!(
+            state.document.borrow().nodes.len(),
+            node_count_before + 1,
+            "the listener's appendChild added one node"
+        );
+        let rerendered = state.rerender(viewport).expect("rerender");
+
+        // The re-render shows the mutation: the paragraph's background is
+        // red at the click point (initially white).
+        let initial_pixel = initial.pixel(cx as u32, cy as u32).expect("in bounds");
+        let rerendered_pixel = rerendered
+            .pixel(cx as u32, cy as u32)
+            .expect("in bounds");
+        assert!(
+            initial_pixel.red() > 200 && initial_pixel.green() > 200,
+            "the fixture starts white at the click point"
+        );
+        assert!(
+            rerendered_pixel.red() > 200
+                && rerendered_pixel.green() < 100
+                && rerendered_pixel.blue() < 100,
+            "the setAttribute mutation must be visible after rerender()"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pump_wiring_fires_timer_mutations() {
+        let path = write_fixture(
+            "pump",
+            "<html><body><p id=\"x\">x</p>\
+             <script>setTimeout(function() {\
+                document.getElementById('x').setAttribute('data-timer', 'fired');\
+             }, 0);</script></body></html>",
+        );
+        let screen = load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        );
+        let state = as_page(screen);
+
+        let has_flag = |state: &PageRenderState| {
+            let doc = state.document.borrow();
+            let x = *doc.id_map.get("x").expect("x id");
+            match doc.nodes.get(x) {
+                Some(inoda_core::dom::Node::Element(data)) => data
+                    .attributes
+                    .iter()
+                    .any(|(key, _)| key == "data-timer"),
+                _ => false,
+            }
+        };
+        assert!(
+            !has_flag(&state),
+            "the timer must not have fired during the load"
+        );
+        let engine = state.engine.as_ref().expect("runtime");
+        engine.pump();
+        assert!(has_flag(&state), "pump() must fire the due timer");
+        assert!(
+            state.document.borrow().dirty,
+            "the timer's mutation marks the document dirty"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn no_script_skips_execution_and_runtime() {
+        let path = write_fixture(
+            "no-script",
+            "<html><body><p id=\"x\">plain</p>\
+             <noscript><p id=\"fallback\">fallback</p></noscript>\
+             <script>document.getElementById('x').setAttribute('data-js', 'ran');</script>\
+             </body></html>",
+        );
+        let loaded = load_document(path.to_str().expect("utf8"), false).expect("load");
+        assert!(
+            loaded.engine.is_none(),
+            "--no-script must never allocate the runtime"
+        );
+        let doc = loaded.document.borrow();
+        let x = *doc.id_map.get("x").expect("x id");
+        let script_ran = match doc.nodes.get(x) {
+            Some(inoda_core::dom::Node::Element(data)) => data
+                .attributes
+                .iter()
+                .any(|(key, _)| key == "data-js"),
+            _ => false,
+        };
+        assert!(!script_ran, "no script may execute under --no-script");
+        assert!(
+            doc.id_map.contains_key("fallback"),
+            "<noscript> content must parse as elements under --no-script"
+        );
+        assert!(!doc.scripting_enabled());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn no_script_noscript_content_lays_out() {
+        // The render-path half of the --no-script story: with scripting off,
+        // noscript is not inert, so its child element gets a layout box
+        // (with scripting on it is raw text and gets none).
+        let path = write_fixture(
+            "noscript-layout",
+            "<html><body><p id=\"fallback\">fallback</p></body></html>",
+        );
+        let loaded = load_document(path.to_str().expect("utf8"), false).expect("load");
+        let mut doc = loaded.document.borrow_mut();
+        let mut font_system = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        let viewport = doc.viewport();
+        inoda_core::layout::compute_layout(
+            &mut doc,
+            viewport.width as f32,
+            viewport.height as f32,
+            &mut font_system,
+            &mut buffers,
+        );
+        let fallback = *doc.id_map.get("fallback").expect("fallback id");
+        let laid_out = match doc.nodes.get(fallback) {
+            Some(inoda_core::dom::Node::Element(data)) => data.taffy_node.is_some(),
+            _ => false,
+        };
+        assert!(
+            laid_out,
+            "noscript children must lay out (and render) under scripting-off"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn boot_navigation_from_the_runtime_is_queued_not_executed_inline() {
+        // A boot script navigating enqueues into the pending cell; the
+        // engine-level attach must not run any pipeline work inside script
+        // execution (the re-entrancy rule). Headless single-shot callers
+        // never drain it.
+        let path = write_fixture(
+            "boot-nav",
+            "<html><body><p>x</p><script>location.assign('somewhere.html');</script></body></html>",
+        );
+        let loaded = load_document(path.to_str().expect("utf8"), true).expect("load");
+        let engine = loaded.engine.expect("runtime");
+        assert!(
+            engine.boot_script_errors.is_empty(),
+            "navigation enqueue is not an error"
+        );
+        let pending = loaded
+            .pending_navigation
+            .borrow()
+            .clone();
+        assert_eq!(
+            pending,
+            Some(NavigationRequest::Assign("somewhere.html".to_string())),
+            "the boot-time assign is queued for the interactive loop to drain"
+        );
+        drop(Rc::clone(&engine.document));
         let _ = std::fs::remove_file(path);
     }
 }

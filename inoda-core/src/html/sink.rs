@@ -545,6 +545,33 @@ mod tests {
     }
 
     #[test]
+    fn noscript_content_parses_as_elements_with_scripting_disabled() {
+        // Plan task 1.9a: threading html5ever's TreeBuilderOpts
+        // .scripting_enabled parses noscript children as real elements when
+        // scripting is off (the --no-script fallback page), and the flag is
+        // recorded on the Document.
+        let doc = crate::html::parse_html_with_scripting(
+            "<body><noscript><p>js off</p></noscript><p>on</p></body>",
+            false,
+        );
+        assert!(!doc.scripting_enabled(), "the flag must reach the Document");
+        let noscript = element_by_tag(&doc, "noscript").expect("noscript");
+        let noscript_ps: Vec<_> = children_of_kind(&doc, noscript)
+            .into_iter()
+            .filter(|c| matches!(doc.nodes.get(*c), Some(Node::Element(d)) if &*d.tag_name == "p"))
+            .collect();
+        assert_eq!(
+            noscript_ps.len(),
+            1,
+            "noscript content must parse as elements under scripting-off"
+        );
+        assert_eq!(text_of(&doc, noscript_ps[0]), "js off");
+        // The scripting-on default keeps raw-text treatment (sibling test
+        // above pins it; re-assert the pair stays consistent).
+        assert!(parse_html("<body><noscript>x</noscript></body>").scripting_enabled());
+    }
+
+    #[test]
     fn text_nodes_are_concatenated() {
         let doc = parse_html("<p>foo &amp;&amp; bar</p>");
         let p = element_by_tag(&doc, "p").expect("p");

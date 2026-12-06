@@ -58,8 +58,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,270,976 | 5.980 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,386,766 | 4.184 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,836,224 | 6.520 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,509,192 | 4.301 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
@@ -88,6 +88,22 @@ this time: the second clean-target rebuild the task-1.7 protocol used did not
 fit on the build disk, so rebuild drift since the task-1.7 measurement is not
 separated out; the exe delta (0.07%) bounds the real code addition at the
 sub-0.1% scale the window surface implies.
+Task 1.9a (the runtime attach pipeline: `JsEngine::attach` with
+snapshot-then-execute inline script boot, the readyState/scripting document
+state, the `document.write` no-ops, the node-identity listener stores, the
+noscript scripting flag threading, the shell's `NavigationHal`
+implementation, unified loader with the runtime attach, click tier-merge,
+per-frame `pump()` wiring, the navigation drain, and the `--no-script`
+flag) added 565,248 exe (9.01%) and 122,426 rlib (2.79%) bytes over the
+task-1.8 rows. The exe jump is the QuickJS engine code finally being
+*referenced* by the shell: the engine crate has carried QuickJS since its
+creation, but until 1.9a the desktop shell touched no runtime symbol, so the
+linker GC'd the whole QuickJS object set from the executable. The rlib delta
+(2.79%) is the honest engine code cost of this task; the exe delta is the
+runtime's link-in cost, which the product requires permanently (Tier 2 ships
+JS) — on the OS shell target the code is present regardless, and the 1.9a
+win is that script-less pages and `--no-script` skip the runtime
+*allocation* (RAM), not the code size.
 The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in

@@ -6,7 +6,7 @@
 //! - `document.createElement`, `document.appendChild` (mutate the arena DOM)
 //! - `document.activeElement` (focused element or null; the task-1.6 focus model)
 //! - `scrollY` (getter property), `scrollTo(x, y)`, `scrollBy(x, y)` (document scroll state; the scroll event dispatches through the standard path on change; plan task 1.7)
-//! - `element.addEventListener` / `document.addEventListener` (listener registries with `{capture, once, passive}` options; invoked by the event dispatch below)
+//! - `element.addEventListener` / `document.addEventListener` (listener registries with `{capture, once, passive}` options; invoked by the event dispatch below; element stores are keyed by node identity so they survive wrapper collection)
 //! - `element.removeEventListener` / `document.removeEventListener` (exact type + callback + capture match)
 //! - `setTimeout`, `setInterval` (cooperative timer queue via `pump()`)
 //!
@@ -80,14 +80,25 @@
 //! the capture flag filters. Document-level listeners fire at the arena-root
 //! endpoint per their capture flag. The dispatch target is force-wrapped
 //! (`_wrapNode` via `_nodeFromKeyRaw`) so `event.target` is valid even when
-//! the page never touched the node; path nodes without a wrapper-cache entry
-//! are skipped. Each node's listeners are invoked over a snapshot of the
-//! live list (mid-dispatch additions and removals affect only later
-//! dispatches); `once` entries auto-remove; `stopPropagation` skips
-//! remaining nodes and phases (`stopImmediatePropagation` is out of scope);
-//! the flags read back as [`DispatchResult`]. Keyboard events reach JS with
-//! 1.10 (the engine-side keyboard constructor lives in
-//! `events::Event::keyboard` for task 1.6).
+//! the page never touched the node. **Listener lifetime (fixed in task
+//! 1.9a):** element listener stores live in `document.__nodeListeners` keyed
+//! by node identity, not on the JS wrapper — wrappers are collectible
+//! whenever the page drops them (the `_wrapNode` cache is weak by design),
+//! and before the fix a boot-registered listener was lost with its wrapper
+//! before the first event reached the node. Stores are pruned when they
+//! empty, and by the `__nodeRegistry` callback when the node becomes
+//! unreachable (detached with no JS handles — `_nodeReachableRaw`); a
+//! documented residual: listeners on nodes removed from the DOM after their
+//! last wrapper died, with no later wrapper revival, linger until engine
+//! teardown (bounded by their closures; delegated listeners on
+//! document/window — the dominant chat-app pattern — are unaffected).
+//! Path nodes without a listener store are skipped. Each node's listeners
+//! are invoked over a snapshot of the live list (mid-dispatch additions and
+//! removals affect only later dispatches); `once` entries auto-remove;
+//! `stopPropagation` skips remaining nodes and phases
+//! (`stopImmediatePropagation` is out of scope); the flags read back as
+//! [`DispatchResult`]. Keyboard events reach JS with 1.10 (the engine-side
+//! keyboard constructor lives in `events::Event::keyboard` for task 1.6).
 //!
 //! **Scrolling (plan task 1.7):** `scrollY` is a getter property over the
 //! `_scrollYRaw` native, and `scrollTo(x, y)`/`scrollBy(x, y)` are globals
@@ -98,6 +109,29 @@
 //! target only on change (clamped no-ops fire nothing; no coalescing in v1).
 //! Engine-side scrolling (`InputHal::scroll`) dispatches no JS events — the
 //! documented two-tier split; the tiers merge when a runtime attaches (1.9).
+//!
+//! **Script execution, inline (plan task 1.9a):** [`JsEngine::attach`] is
+//! the pipeline attach point (the shell's first runtime integration;
+//! `try_new` stays the bare primitive): it installs the host navigation
+//! callback before boot scripts run, moves `document.readyState` to
+//! `"interactive"`, snapshot-then-executes the eligible inline scripts in
+//! document order, dispatches `DOMContentLoaded` at the document (bubbles —
+//! window bubble listeners fire), moves to `"complete"`, and dispatches
+//! `load` at the window (window-targeted; document-level listeners never
+//! see it). Eligibility: tag `script`, no `src` attribute (external scripts
+//! wait for 1.9b), and `type` absent or `text/javascript`/
+//! `application/javascript` compared ASCII case-insensitively — anything
+//! else, including `module`, is skipped with a `console.warn` (no ESM). A
+//! throwing script is caught at the boundary: logged through the console
+//! sink, recorded in `JsEngine::boot_script_errors`, boot continues, and
+//! DCL/load still fire (uncaught errors don't halt parsing; `window.onerror`
+//! is 1.14). `document.write`/`writeln` are polyfill no-ops with a
+//! `console.warn` (the post-parse execution model cannot reproduce
+//! parser-inserted writes). Mutation-dirty completeness: `appendChild` and
+//! `removeChild` mark `Document::dirty` through the Document layer (content
+//! changed = the 1.6 content-dirt rerender path), while `createElement`
+//! does not (`add_detached_node` — a detached node is invisible until
+//! appended).
 //!
 //! **Design decision — `Rc<RefCell<Document>>`:** The Document is held behind
 //! `Rc<RefCell<Document>>` rather than `Arc<Mutex<Document>>` because QuickJS is
@@ -126,6 +160,54 @@ use rquickjs::{Context, Persistent, Runtime};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
+
+/// Collects the sources of eligible parser-inserted inline scripts in arena
+/// creation order (creation-order iteration ≈ document order for parser
+/// output). Eligibility (plan task 1.9a): tag = `script`, **no `src`
+/// attribute** (external scripts are skipped silently in 1.9a — 1.9b
+/// consumes the 1.26-stored bytes), and `type` absent or a JS MIME compared
+/// ASCII case-insensitively (`text/javascript`, `application/javascript`);
+/// anything else — including `module` — is skipped with a `console.warn`
+/// (ESM is out of scope). Script text is the concatenation of raw text
+/// children, executed via `execute_script` in document order by
+/// [`JsEngine::attach`]'s snapshot-then-execute boot.
+fn collect_inline_scripts(doc: &Document) -> Vec<String> {
+    let mut sources = Vec::new();
+    for (node_id, node) in doc.nodes.iter() {
+        let crate::dom::Node::Element(data) = node else {
+            continue;
+        };
+        if &*data.tag_name != "script" {
+            continue;
+        }
+        if data.attributes.iter().any(|(key, _)| key == "src") {
+            continue;
+        }
+        if let Some((_, mime)) = data.attributes.iter().find(|(key, _)| key == "type") {
+            let supported = mime.eq_ignore_ascii_case("text/javascript")
+                || mime.eq_ignore_ascii_case("application/javascript");
+            if !supported {
+                println!(
+                    "[JS console.warn] skipping <script type=\"{mime}\"> (node \
+                     index:generation {}:{}): not a supported JS MIME type; ESM is out of scope",
+                    node_id.into_raw_parts().0,
+                    node_id.into_raw_parts().1
+                );
+                continue;
+            }
+        }
+        let mut source = String::new();
+        let mut child = doc.first_child_of(node_id);
+        while let Some(child_id) = child {
+            if let Some(crate::dom::Node::Text(text)) = doc.nodes.get(child_id) {
+                source.push_str(&text.text);
+            }
+            child = doc.next_sibling_of(child_id);
+        }
+        sources.push(source);
+    }
+    sources
+}
 
 /// Errors from QuickJS runtime setup, Web API registration, dispatch, or script evaluation.
 #[derive(Debug, Clone)]
@@ -305,6 +387,12 @@ pub struct JsEngine {
     pump_ticks: Rc<Cell<u32>>,
     /// Track start time of the current JS execution block to prevent infinite loops.
     last_start_time: Rc<Cell<Option<Instant>>>,
+    /// Uncaught script errors surfaced during the task-1.9a boot (one entry
+    /// per throwing inline script, the same text the console sink printed).
+    /// Boot continues past a throwing script and DCL/load still fire, so
+    /// this is the host-observable record of what was dropped. Empty for
+    /// `try_new` and for clean boots.
+    pub boot_script_errors: Vec<String>,
     /// Host navigation callback slot (plan task 1.8): the natives created at
     /// init capture this shared cell, so a host can install the callback any
     /// time before scripts run (`set_navigation`; the task-1.9a `attach`
@@ -333,10 +421,16 @@ impl JsEngine {
     /// dispatches a `click` [`Event`] targeted at the hit node. A miss
     /// (no element hit) dispatches nothing and reports both flags unset;
     /// the current hit-test contract is unchanged (task 2.16 refines it).
+    ///
+    /// Callers pass **view coordinates** (plan task 1.7 convention,
+    /// completed here by task 1.9a): the entry adds the current scroll
+    /// offset to `y` internally before the absolute-document-coordinate
+    /// `hit_test`, mirroring `InputHal::pointer`. At scroll 0 the
+    /// translation is an identity, so pre-1.9a behavior is unchanged.
     pub fn dispatch_click(&self, x: f32, y: f32) -> Result<DispatchResult, JsEngineError> {
         let hit = {
             let doc = self.document.borrow();
-            doc.hit_test(x, y)
+            doc.hit_test(x, y + doc.scroll_y())
         };
         match hit {
             Some(node_id) => self.dispatch_event(crate::events::Event::new("click", node_id)),
@@ -492,6 +586,7 @@ impl JsEngine {
             pump_ticks: Rc::new(Cell::new(0)),
             last_start_time,
             navigation: Rc::new(RefCell::new(None)),
+            boot_script_errors: Vec::new(),
         };
 
         engine.init_web_api()?;
@@ -515,6 +610,92 @@ impl JsEngine {
         slot: &Rc<RefCell<Option<Rc<RefCell<dyn crate::hal::NavigationHal>>>>>,
     ) -> Option<Rc<RefCell<dyn crate::hal::NavigationHal>>> {
         slot.borrow().clone()
+    }
+
+    /// Boot entry — the pipeline attach point (plan task 1.9a), built on
+    /// [`JsEngine::try_new`], which stays the bare primitive. Stores the
+    /// navigation callback (so a boot-time `location.reload()` reaches a
+    /// live callback), moves the document to [`ReadyState::Interactive`],
+    /// executes the eligible inline scripts (see
+    /// [`collect_inline_scripts`]) when scripting is enabled, dispatches
+    /// `DOMContentLoaded` at the document (the arena root; bubbles, so
+    /// window bubble listeners fire), moves to [`ReadyState::Complete`],
+    /// and dispatches `load` at the window via
+    /// [`JsEngine::dispatch_window_event`] (window-targeted; document-level
+    /// listeners never see it — the window's propagation path is just the
+    /// window).
+    ///
+    /// A throwing script is caught at this boundary (`execute_script`
+    /// surfaces it as `JsEngineError::ScriptEval` and prints nothing
+    /// itself): it is logged through the console sink, recorded in
+    /// [`JsEngine::boot_script_errors`], and boot continues with the next
+    /// script; DCL/load still fire (spec: uncaught errors don't halt
+    /// parsing; `window.onerror` is plan task 1.14). The interrupt handler
+    /// composes: an infinite-loop boot script trips the interrupt, surfaces
+    /// as `ScriptEval`, and boot continues. Scripting off: the state
+    /// transitions and DCL/load dispatches happen, but nothing executes
+    /// (spec-faithful; harmless without listeners). Divergence: scripts
+    /// execute post-parse, so they observe `readyState === "interactive"`
+    /// (the spec's mid-parse `"loading"` execution model is not reproducible
+    /// in a one-shot parser — and `document.write` is ignored anyway).
+    pub fn attach(
+        document: Document,
+        navigation: Option<Rc<RefCell<dyn crate::hal::NavigationHal>>>,
+    ) -> Result<Self, JsEngineError> {
+        let scripting_enabled = document.scripting_enabled();
+        let mut engine = JsEngine::try_new(document)?;
+        if let Some(navigation) = navigation {
+            engine.set_navigation(navigation);
+        }
+        engine
+            .document
+            .borrow_mut()
+            .set_ready_state(crate::dom::ReadyState::Interactive);
+
+        if scripting_enabled {
+            // Snapshot first, then execute: collect the eligible sources in
+            // one pass before any of them runs, so a script that mutates the
+            // tree mid-boot (e.g. removing a later script element) cannot
+            // desync the walk. The question "does a removed not-yet-executed
+            // script still run?" has no observable browser answer for
+            // parser-inserted inline scripts (browsers execute them at
+            // parse time, before later siblings exist) — snapshot-then-
+            // execute is the simpler defensible rule.
+            let sources = {
+                let doc = engine.document.borrow();
+                collect_inline_scripts(&doc)
+            };
+            for source in sources {
+                if let Err(error) = engine.execute_script(&source) {
+                    println!(
+                        "[JS console.error] uncaught error in inline script during boot: {error}"
+                    );
+                    engine.boot_script_errors.push(error.to_string());
+                }
+            }
+        }
+
+        // DOMContentLoaded at the document endpoint (the arena root): the
+        // phased dispatcher fires document listeners there and the window
+        // super-root endpoints fire window listeners around the walk.
+        // Borrow discipline: read root_id in its own borrow and drop it
+        // before the dispatch (no document borrow held across a JS
+        // callback).
+        let root_id = engine.document.borrow().root_id;
+        if let Err(error) = engine.dispatch_event(crate::events::Event::new(
+            "DOMContentLoaded",
+            root_id,
+        )) {
+            println!("[JS console.error] DOMContentLoaded dispatch failed during boot: {error}");
+        }
+        engine
+            .document
+            .borrow_mut()
+            .set_ready_state(crate::dom::ReadyState::Complete);
+        if let Err(error) = engine.dispatch_window_event("load") {
+            println!("[JS console.error] load dispatch failed during boot: {error}");
+        }
+        Ok(engine)
     }
 
     /// Exposes Rust functions to the JavaScript global object
@@ -1028,7 +1209,12 @@ impl JsEngine {
 
                         let mut data = crate::dom::ElementData::new(local_name.clone());
                         data.js_handles = 1; // Start with 1 as we return it to JS
-                        let index = doc.add_node(crate::dom::Node::Element(data));
+                        // Mutation-dirty rule (plan task 1.9a): a detached
+                        // node is invisible until appended, so creation
+                        // alone must not trigger the content-dirt re-render;
+                        // appendChild/removeChild mark dirty through the
+                        // Document layer.
+                        let index = doc.add_detached_node(crate::dom::Node::Element(data));
                         drop(doc);
 
                         NodeHandle::from_node_id(index)
@@ -1060,17 +1246,24 @@ impl JsEngine {
                 "document appendChild",
             )?;
 
-            // _garbageCollectNodeRaw: invoked natively by JS FinalizationRegistry
+            // _garbageCollectNodeRaw: invoked natively by JS FinalizationRegistry.
+            // Returns true when the registry record should be treated as
+            // processed (always: the decrement is queued; the batched sweep
+            // reclaims later), so the JS-side callback can gate its listener
+            // store pruning on the reachability probe below.
             let gc_func = js_try(
                 rquickjs::Function::new(ctx.clone(), {
                     let doc_ref = doc_ref.clone();
-                    move |node_key: rquickjs::Array<'_>| {
+                    move |node_key: rquickjs::Array<'_>| -> bool {
                         if let (Ok(idx), Ok(gen_val)) =
                             (node_key.get::<u32>(0), node_key.get::<u64>(1))
                         {
                             let node_id = NodeId::from_raw_parts(idx as usize, gen_val);
                             let mut doc = doc_ref.borrow_mut();
                             doc.try_cleanup_node(node_id);
+                            true
+                        } else {
+                            false
                         }
                     }
                 }),
@@ -1079,6 +1272,49 @@ impl JsEngine {
             js_try(
                 document_obj.set("_garbageCollectNodeRaw", gc_func),
                 "document _garbageCollectNodeRaw",
+            )?;
+
+            // _nodeReachableRaw (plan task 1.9a listener-lifetime fix): true
+            // when the node still exists and is reachable — connected to the
+            // arena root, or still JS-referenced (js_handles > 0, so a
+            // detached node could be re-attached). The __nodeRegistry
+            // callback prunes a node's listener store exactly when this
+            // turns false: listeners die with unreachable nodes (browser
+            // semantics) but survive wrapper death while the node lives.
+            let node_reachable_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move |idx: u32, gen_val: u64| -> bool {
+                        let node_id = NodeId::from_raw_parts(idx as usize, gen_val);
+                        let doc = doc_ref.borrow();
+                        let js_handles = match doc.nodes.get(node_id) {
+                            Some(node) => match node {
+                                crate::dom::Node::Element(data) => data.js_handles,
+                                crate::dom::Node::Text(data) => data.js_handles,
+                                crate::dom::Node::Comment(data) => data.js_handles,
+                                crate::dom::Node::Doctype(data) => data.js_handles,
+                                crate::dom::Node::Root(data) => data.js_handles,
+                            },
+                            None => return false,
+                        };
+                        if js_handles > 0 {
+                            return true;
+                        }
+                        let mut current = Some(node_id);
+                        while let Some(id) = current {
+                            if id == doc.root_id {
+                                return true;
+                            }
+                            current = doc.parent_of(id);
+                        }
+                        false
+                    }
+                }),
+                "Function _nodeReachableRaw",
+            )?;
+            js_try(
+                document_obj.set("_nodeReachableRaw", node_reachable_func),
+                "document _nodeReachableRaw",
             )?;
 
             // _nodeFromKeyRaw: builds a fresh NodeHandle for an arbitrary arena
@@ -1121,6 +1357,28 @@ impl JsEngine {
             js_try(
                 document_obj.set("_activeElementRaw", active_element_func),
                 "document _activeElementRaw",
+            )?;
+
+            // Document readiness (plan task 1.9a): a state-only native over
+            // the attach pipeline's ready_state transitions; the JS wrapper
+            // exposes it as the document.readyState getter property.
+            let ready_state_func = js_try(
+                rquickjs::Function::new(ctx.clone(), {
+                    let doc_ref = doc_ref.clone();
+                    move || -> &'static str {
+                        let doc = doc_ref.borrow();
+                        match doc.ready_state() {
+                            crate::dom::ReadyState::Loading => "loading",
+                            crate::dom::ReadyState::Interactive => "interactive",
+                            crate::dom::ReadyState::Complete => "complete",
+                        }
+                    }
+                }),
+                "Function _readyStateRaw",
+            )?;
+            js_try(
+                document_obj.set("_readyStateRaw", ready_state_func),
+                "document _readyStateRaw",
             )?;
 
             // Scroll natives (plan task 1.7): state-only bridges over the
@@ -1342,10 +1600,26 @@ impl JsEngine {
                 ctx.eval(
                     r#"
                     document.__nodeCache = new Map();
+                    // Per-node listener stores (plan task 1.9a listener-
+                    // lifetime fix): keyed by node identity (the BigInt
+                    // mapKey), not by the JS wrapper object. A wrapper can
+                    // be collected whenever the page drops its reference
+                    // (the _wrapNode cache is weak by design), but listeners
+                    // belong to the NODE: they must survive wrapper death
+                    // while the node lives, or boot-registered listeners
+                    // would vanish before the first event reaches them.
+                    // Stores are deleted when they empty, and by the
+                    // __nodeRegistry callback when the node becomes
+                    // unreachable (detached with no JS handles).
+                    document.__nodeListeners = new Map();
                     document.__nodeRegistry = new FinalizationRegistry(key => {
                         let mapKey = BigInt(key[0]) | (BigInt(key[1]) << 32n);
                         document.__nodeCache.delete(mapKey);
-                        document._garbageCollectNodeRaw(key);
+                        let freed = document._garbageCollectNodeRaw(key);
+                        if (freed === true
+                            && document._nodeReachableRaw(key[0], key[1]) === false) {
+                            document.__nodeListeners.delete(mapKey);
+                        }
                     });
                     document.__ephemeralRegistry = new FinalizationRegistry(key => {
                         document._garbageCollectNodeRaw(key);
@@ -1439,6 +1713,28 @@ impl JsEngine {
                         }
                     });
 
+                    // document.readyState (plan task 1.9a): a getter property
+                    // over the attach pipeline's state transitions --
+                    // "loading" -> "interactive" (before inline scripts
+                    // execute) -> "complete" (after DOMContentLoaded).
+                    // Post-parse execution means scripts observe
+                    // "interactive" (documented divergence).
+                    Object.defineProperty(document, "readyState", {
+                        get() { return document._readyStateRaw(); }
+                    });
+
+                    // document.write / document.writeln (plan task 1.9a):
+                    // polyfill no-ops. The post-parse execution model cannot
+                    // reproduce parser-inserted writes (the tree is already
+                    // built), so the DOM stays unchanged; warned, not
+                    // simulated.
+                    document.write = function() {
+                        console.warn("document.write ignored: parser-inserted writes are out of scope");
+                    };
+                    document.writeln = function() {
+                        console.warn("document.writeln ignored: parser-inserted writes are out of scope");
+                    };
+
                     // Scrolling (plan task 1.7): globals over the document
                     // scroll state. scrollTo/scrollBy take (x, y); x is ignored
                     // (horizontal scrolling is locked at 0 for v1, a documented
@@ -1507,20 +1803,23 @@ impl JsEngine {
 
                         // Returns { store, node } for a path node: the listener
                         // store plus the object bound as this/currentTarget
-                        // (the document object at the root endpoint, the cached
-                        // wrapper elsewhere). Path nodes without a wrapper-cache
-                        // entry are skipped: no listeners can exist on unwrapped
-                        // nodes. The target was force-wrapped above, so it is
-                        // never skipped.
-                        function listenerHolderFor(mapKey) {
+                        // (the document object at the root endpoint, a wrapper
+                        // elsewhere). Since the task-1.9a listener-lifetime
+                        // fix, element stores live in document.__nodeListeners
+                        // keyed by node identity, so a node with listeners is
+                        // never skipped just because its page-side wrapper was
+                        // collected: the store's existence triggers a
+                        // force-wrap for currentTarget. Nodes without a store
+                        // are skipped (no listeners can exist).
+                        function listenerHolderFor(mapKey, pair) {
                             if (mapKey === rootMapKey) {
                                 return { store: document.__listeners, node: document };
                             }
-                            let cachedRef = document.__nodeCache.get(mapKey);
-                            if (!cachedRef) return null;
-                            let wrapper = cachedRef.deref();
+                            let store = document.__nodeListeners.get(mapKey);
+                            if (!store) return null;
+                            let wrapper = document._forceWrapNode(pair);
                             if (!wrapper) return null;
-                            return { store: wrapper.__listeners, node: wrapper };
+                            return { store: store, node: wrapper };
                         }
 
                         // Invokes one node's phase listeners over a snapshot of
@@ -1535,7 +1834,7 @@ impl JsEngine {
                         // of scope).
                         function invokeNode(pair, phase) {
                             let mapKey = BigInt(pair[0]) | (BigInt(pair[1]) << 32n);
-                            let holder = listenerHolderFor(mapKey);
+                            let holder = listenerHolderFor(mapKey, pair);
                             if (!holder || !holder.store || !holder.store[event.type]) return;
                             let snapshot = holder.store[event.type].slice();
                             for (let entry of snapshot) {
@@ -1545,6 +1844,16 @@ impl JsEngine {
                                     let live = holder.store[event.type];
                                     let at = live.indexOf(entry);
                                     if (at !== -1) live.splice(at, 1);
+                                    if (live.length === 0) {
+                                        // Mirror removeEventListener's
+                                        // delete-on-empty so once registries
+                                        // do not linger on the node store.
+                                        delete holder.store[event.type];
+                                        if (holder.store !== document.__listeners
+                                            && Object.keys(holder.store).length === 0) {
+                                            document.__nodeListeners.delete(mapKey);
+                                        }
+                                    }
                                 }
                                 event.currentTarget = holder.node;
                                 entry.callback.call(holder.node, event);
@@ -1763,20 +2072,33 @@ impl JsEngine {
                         Object.defineProperty(proto, "nextSibling", { get() { return document._wrapNode(this._nextSiblingRaw()); } });
                         Object.defineProperty(proto, "tagName", { get() { return this._tagNameRaw(); } });
                         proto.addEventListener = function(eventType, cb, options) {
-                            this.__listeners = this.__listeners || {};
-                            this.__listeners[eventType] = this.__listeners[eventType] || [];
-                            this.__listeners[eventType].push(document._makeListener(options, cb));
+                            let mapKey = BigInt(this.__nodeKey[0]) | (BigInt(this.__nodeKey[1]) << 32n);
+                            let store = document.__nodeListeners.get(mapKey);
+                            if (!store) {
+                                store = {};
+                                document.__nodeListeners.set(mapKey, store);
+                            }
+                            store[eventType] = store[eventType] || [];
+                            store[eventType].push(document._makeListener(options, cb));
                         };
                         proto.removeEventListener = function(eventType, cb, capture) {
-                            if (!this.__listeners || !this.__listeners[eventType]) return;
+                            let mapKey = BigInt(this.__nodeKey[0]) | (BigInt(this.__nodeKey[1]) << 32n);
+                            let store = document.__nodeListeners.get(mapKey);
+                            if (!store || !store[eventType]) return;
                             let wantCapture = (typeof capture === "boolean")
                                 ? capture
                                 : !!(capture && capture.capture === true);
-                            this.__listeners[eventType] = this.__listeners[eventType].filter(
+                            store[eventType] = store[eventType].filter(
                                 function(entry) {
                                     return !(entry.callback === cb && entry.capture === wantCapture);
                                 }
                             );
+                            if (store[eventType].length === 0) {
+                                delete store[eventType];
+                                if (Object.keys(store).length === 0) {
+                                    document.__nodeListeners.delete(mapKey);
+                                }
+                            }
                         };
                     })
                     "#,
@@ -3044,5 +3366,325 @@ mod tests {
             "page.html#x",
             "hash stays state-only; navigation entries are no-ops"
         );
+    }
+
+    // ---- Script execution, inline (plan task 1.9a) ----
+
+    #[test]
+    fn attach_boot_order_is_scripts_then_dcl_then_load() {
+        let doc = crate::html::parse_html(
+            "<body>\
+             <script>\
+             globalThis.__order = ['s1'];\
+             document.addEventListener('DOMContentLoaded', function() {\
+                globalThis.__order.push('dcl');\
+             });\
+             window.addEventListener('load', function() {\
+                globalThis.__order.push('load');\
+             });\
+             </script>\
+             <script>globalThis.__order.push('s2');</script>\
+             </body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // Script 1 registers the listeners, script 2 runs before DCL fires,
+        // DCL fires before load.
+        assert_eq!(read_global(&engine, "__order"), "s1,s2,dcl,load");
+    }
+
+    #[test]
+    fn attach_scripts_observe_interactive_and_post_state_is_complete() {
+        let doc = crate::html::parse_html(
+            "<body><script>globalThis.__rsDuringBoot = document.readyState;</script></body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // Post-parse execution divergence: scripts run after the tree is
+        // built, so they observe "interactive", never "loading".
+        assert_eq!(read_global(&engine, "__rsDuringBoot"), "interactive");
+        assert_eq!(
+            engine
+                .execute_script("document.readyState")
+                .expect("readyState"),
+            "complete"
+        );
+    }
+
+    #[test]
+    fn attach_dcl_targets_the_document_endpoint_and_reaches_window_listeners() {
+        let doc = crate::html::parse_html(
+            "<body>\
+             <script>\
+             globalThis.__dcl = [];\
+             document.addEventListener('DOMContentLoaded', function(e) {\
+                globalThis.__dcl.push(\
+                    'doc:' + String(e.currentTarget === document) + ':'\
+                    + String(e.target === document._wrapNode(document._documentRootRaw()))\
+                );\
+             });\
+             window.addEventListener('DOMContentLoaded', function(e) {\
+                globalThis.__dcl.push(\
+                    'win:' + String(e.currentTarget === window) + ':'\
+                    + String(e.target === document._wrapNode(document._documentRootRaw()))\
+                );\
+             });\
+             </script>\
+             </body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // DCL dispatches at the document (the arena root): the document
+        // listener sees currentTarget === document with the document-endpoint
+        // target, and the window bubble listener fires after it (bubbles).
+        assert_eq!(read_global(&engine, "__dcl"), "doc:true:true,win:true:true");
+    }
+
+    #[test]
+    fn attach_load_targets_the_window_and_document_listeners_do_not_see_it() {
+        let doc = crate::html::parse_html(
+            "<body>\
+             <script>\
+             globalThis.__load = [];\
+             document.addEventListener('load', function() {\
+                globalThis.__load.push('docCapture');\
+             }, { capture: true });\
+             document.addEventListener('load', function() {\
+                globalThis.__load.push('docBubble');\
+             });\
+             window.addEventListener('load', function(e) {\
+                globalThis.__load.push(\
+                    'win:' + String(e.target === window) + ':'\
+                    + String(e.currentTarget === window)\
+                );\
+             });\
+             </script>\
+             </body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // load dispatches at the window via dispatch_window_event: target =
+        // currentTarget = window, and document-level listeners (capture and
+        // bubble) never fire — the window's propagation path is just the
+        // window (spec-correct).
+        assert_eq!(read_global(&engine, "__load"), "win:true:true");
+    }
+
+    #[test]
+    fn attach_throwing_script_does_not_halt_boot() {
+        // Pinned observability choice: the boot's uncaught-error record is
+        // the `JsEngine::boot_script_errors` field (the same error text is
+        // printed through the console sink; Rust tests cannot capture
+        // stdout, so the field is the asserted observable).
+        let doc = crate::html::parse_html(
+            "<body>\
+             <script>globalThis.__ran = ['s1']; throw new Error('boom');</script>\
+             <script>globalThis.__ran.push('s2');</script>\
+             <script>document.addEventListener('DOMContentLoaded', function() {\
+                globalThis.__ran.push('dcl');\
+             });</script>\
+             </body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // The throwing script's earlier work stands; the later scripts and
+        // DCL still run.
+        assert_eq!(read_global(&engine, "__ran"), "s1,s2,dcl");
+        assert_eq!(
+            engine.boot_script_errors.len(),
+            1,
+            "one uncaught script error recorded; boot continued"
+        );
+        assert_eq!(
+            engine
+                .execute_script("document.readyState")
+                .expect("readyState"),
+            "complete",
+            "DCL/load still fire past a throwing script"
+        );
+    }
+
+    #[test]
+    fn attach_skips_src_module_and_non_js_mime_scripts() {
+        let doc = crate::html::parse_html(
+            "<body>\
+             <script>globalThis.__ran = 'ran';</script>\
+             <script src=\"external.js\"></script>\
+             <script type=\"module\">globalThis.__ran = 'module-ran';</script>\
+             <script type=\"text/plain\">globalThis.__ran = 'plain-ran';</script>\
+             <script type=\"TEXT/JAVASCRIPT\">globalThis.__caseRan = 'case-ran';</script>\
+             </body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // External scripts are skipped silently in 1.9a (1.9b consumes the
+        // 1.26-stored bytes); module and non-JS MIME are skipped with a
+        // console.warn; the JS MIME comparison is ASCII case-insensitive.
+        assert_eq!(read_global(&engine, "__ran"), "ran");
+        assert_eq!(read_global(&engine, "__caseRan"), "case-ran");
+        assert!(
+            engine.boot_script_errors.is_empty(),
+            "skips are not errors"
+        );
+    }
+
+    #[test]
+    fn document_write_and_writeln_are_noops() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let before = engine.document.borrow().nodes.len();
+
+        engine
+            .execute_script(
+                "document.write('<p>injected</p>'); document.writeln('more');",
+            )
+            .expect("document.write calls");
+        let after = engine.document.borrow().nodes.len();
+        assert_eq!(after, before, "the DOM stays unchanged");
+        assert!(
+            engine
+                .execute_script("document.querySelector('injected') === null")
+                .expect("probe")
+                == "true",
+            "no injected element exists"
+        );
+    }
+
+    #[test]
+    fn scripting_off_attach_executes_nothing_but_fires_the_lifecycle() {
+        let mut doc = crate::html::parse_html(
+            "<body>\
+             <script>globalThis.__ran = 'ran';</script>\
+             <script>window.addEventListener('DOMContentLoaded', function() {\
+                globalThis.__lifecycle = 'dcl-ran';\
+             });</script>\
+             </body>",
+        );
+        doc.set_scripting_enabled(false);
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // Nothing executed: no globals, no listeners (so the DCL dispatch
+        // was harmless), and the state transitions still ran to Complete.
+        assert_eq!(read_global(&engine, "__ran"), "undefined");
+        assert_eq!(read_global(&engine, "__lifecycle"), "undefined");
+        assert_eq!(
+            engine
+                .execute_script("document.readyState")
+                .expect("readyState"),
+            "complete"
+        );
+    }
+
+    #[test]
+    fn attach_boot_snapshot_does_not_desync_when_a_script_removes_a_later_script() {
+        let doc = crate::html::parse_html(
+            "<body>\
+             <script>\
+             var later = document.getElementById('later');\
+             later.parentNode.removeChild(later);\
+             </script>\
+             <script id=\"later\">globalThis.__removedStillRan = 'yes';</script>\
+             </body>",
+        );
+        let engine = JsEngine::attach(doc, None).expect("attach");
+
+        // Snapshot-then-execute: the boot collected both sources before any
+        // ran, so removing the later script element mid-boot cannot desync
+        // the walk and the collected source still executes (the rule pinned
+        // in the plan for parser-inserted inline scripts).
+        assert_eq!(read_global(&engine, "__removedStillRan"), "yes");
+    }
+
+    #[test]
+    fn bridge_mutations_mark_dirty_but_creation_does_not() {
+        let doc = crate::html::parse_html("<body><p id=\"x\">x</p></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // appendChild marks the document dirty (content changed).
+        engine.document.borrow_mut().dirty = false;
+        engine
+            .execute_script(
+                "document.appendChild(document._documentRootRaw(), document.createElement('div'));",
+            )
+            .expect("appendChild");
+        assert!(engine.document.borrow().dirty);
+
+        // removeChild marks the document dirty.
+        engine.document.borrow_mut().dirty = false;
+        engine
+            .execute_script(
+                "var x = document.getElementById('x');\
+                 x.parentNode.removeChild(x);",
+            )
+            .expect("removeChild");
+        assert!(engine.document.borrow().dirty);
+
+        // createElement does not (a detached node is invisible until
+        // appended).
+        engine.document.borrow_mut().dirty = false;
+        engine
+            .execute_script("document.createElement('span');")
+            .expect("createElement");
+        assert!(!engine.document.borrow().dirty);
+    }
+
+    #[test]
+    fn dispatch_click_translates_view_coordinates_by_scroll() {
+        // Regression test for the 1.7-documented convention (verified gap:
+        // dispatch_click hit-tested raw view coordinates). Scrolled
+        // document, view coordinates must hit the element under the cursor.
+        let mut words = String::new();
+        for _ in 0..200 {
+            words.push_str("lorem ipsum ");
+        }
+        let mut doc = crate::html::parse_html(&format!(
+            "<html><body><div style=\"height:500px\">spacer</div>\
+             <p id=\"b\">hit</p><p>{words}</p></body></html>"
+        ));
+        let stylesheet = doc.stylesheet.clone();
+        crate::css::compute_styles(&mut doc, &stylesheet);
+        let mut fonts = cosmic_text::FontSystem::new();
+        let mut buffers = std::collections::HashMap::new();
+        crate::layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
+        doc.scroll_to(400.0);
+        let engine = JsEngine::try_new(doc).expect("try_new");
+
+        // Absolute box center of the paragraph, read from the computed
+        // layout (the fixture mirrors the 1.7 pointer test: the paragraph
+        // sits directly below the 500 px spacer).
+        let (cx, cy_abs) = {
+            let doc = engine.document.borrow();
+            let p_id = *doc.id_map.get("b").expect("p id");
+            let p_taffy = match doc.nodes.get(p_id) {
+                Some(Node::Element(data)) => data.taffy_node.expect("p taffy node"),
+                _ => panic!("p is not an element"),
+            };
+            let layout = doc.taffy_tree.layout(p_taffy).expect("p layout");
+            (
+                layout.location.x + layout.size.width / 2.0,
+                layout.location.y + layout.size.height / 2.0,
+            )
+        };
+        assert!(
+            cy_abs > 500.0,
+            "the fixture must place the target below the scrolled-away spacer"
+        );
+
+        engine
+            .execute_script(
+                "var __b = document.getElementById('b');\
+                 __b.addEventListener('click', function(e) {\
+                    globalThis.__hit = String(e.target === __b);\
+                 });",
+            )
+            .expect("register listener");
+
+        // View coordinates (absolute y minus the scroll offset): the entry
+        // translates internally, so the click lands on the paragraph.
+        let result = engine
+            .dispatch_click(cx, cy_abs - 400.0)
+            .expect("dispatch click");
+        assert!(!result.default_prevented);
+        assert_eq!(read_global(&engine, "__hit"), "true");
     }
 }

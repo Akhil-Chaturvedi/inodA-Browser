@@ -15,7 +15,8 @@
 //! are iterative and stack-based to avoid stack overflow on deep DOM trees.
 //!
 //! Comment and doctype nodes get no Taffy node. Subtrees of inert elements
-//! (`dom::is_inert_element_name`: `template`, `script`, `style`, `noscript`)
+//! (`dom::is_inert_element_name`: `template`, `script`, `style`, and
+//! `noscript` while scripting is enabled)
 //! get no text buffers or layout boxes; diagnostics (`dump_layout`) still
 //! list them with null boxes.
 //!
@@ -314,7 +315,7 @@ fn prepare_text_buffers(
         // Inert element subtrees (template/script/style/noscript) get no text
         // buffers or layout boxes.
         if let Some(crate::dom::Node::Element(d)) = document.nodes.get(node_id) {
-            if crate::dom::is_inert_element_name(&d.tag_name) {
+            if crate::dom::is_inert_element_name(&d.tag_name, document.scripting_enabled()) {
                 continue;
             }
         }
@@ -439,7 +440,8 @@ fn build_taffy_node(
         let is_text = matches!(document.nodes.get(nid), Some(crate::dom::Node::Text(_)));
         let is_inert_subtree = matches!(
             document.nodes.get(nid),
-            Some(crate::dom::Node::Element(d)) if crate::dom::is_inert_element_name(&d.tag_name)
+            Some(crate::dom::Node::Element(d))
+                if crate::dom::is_inert_element_name(&d.tag_name, document.scripting_enabled())
         );
         if !is_text && !is_inert_subtree {
             let mut children = Vec::new();
@@ -476,7 +478,8 @@ fn build_taffy_node(
 
         if matches!(
             document.nodes.get(node_id),
-            Some(crate::dom::Node::Element(d)) if crate::dom::is_inert_element_name(&d.tag_name)
+            Some(crate::dom::Node::Element(d))
+                if crate::dom::is_inert_element_name(&d.tag_name, document.scripting_enabled())
         ) {
             // Inert element subtrees (template/script/style/noscript) get no
             // box and are skipped by rendering. Dumps still show contents.

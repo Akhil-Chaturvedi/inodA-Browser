@@ -25,11 +25,14 @@
 //!   skipped by layout and rendering (inert per spec); they remain visible in
 //!   dumps. A separate document fragment is revisit-at-6.16 scope. The same
 //!   presentation guard covers `script`, `style`, and `noscript`
-//!   (`dom::is_inert_element_name`): their raw text is stored faithfully and
-//!   shown by dumps, but never laid out or drawn — the hardcoded equivalent
-//!   of UA `display: none` until task 2.18 adds a real UA stylesheet
-//!   (`head`/`title` are not yet covered and still lay out, matching the
-//!   pre-html5ever goldens).
+//!   (`dom::is_inert_element_name`; `noscript` is inert only while scripting
+//!   is enabled): their raw text is stored faithfully and shown by dumps, but
+//!   never laid out or drawn — the hardcoded equivalent of UA `display: none`
+//!   until task 2.18 adds a real UA stylesheet (`head`/`title` are not yet
+//!   covered and still lay out, matching the pre-html5ever goldens). Since
+//!   task 1.9a, `parse_html_with_scripting(source, false)` threads
+//!   html5ever's `TreeBuilderOpts.scripting_enabled` so `<noscript>` content
+//!   parses as real elements under scripting-off.
 //! - Stylesheet collection happens once after `finish()` in document order;
 //!   final content is identical to the retired builder's mid-parse
 //!   accumulation.
@@ -49,8 +52,25 @@ use sink::HtmlSink;
 ///
 /// Input is UTF-8 by contract; charset detection is implementation-plan
 /// task 1.12. The `&str -> Document` signature is stable for the fuzz target
-/// and benches.
+/// and benches. Scripting is enabled (the default): `noscript` parses as raw
+/// text and `document.scripting_enabled()` is true.
 pub fn parse_html(html: &str) -> Document {
-    let parser = html5ever::parse_document(HtmlSink::default(), html5ever::ParseOpts::default());
-    parser.one(html)
+    parse_html_with_scripting(html, true)
+}
+
+/// Parse with the HTML scripting flag (plan task 1.9a): threads
+/// html5ever's `TreeBuilderOpts.scripting_enabled`, which governs the
+/// `<noscript>` raw-text treatment per spec (scripting off parses noscript
+/// children as real elements), and records the same value on the returned
+/// `Document` (`Document::scripting_enabled`) so the layout, rendering, and
+/// focus walks — and the task-1.9a attach decision — read one consistent
+/// flag. `parse_html` delegates here with `true`; existing call sites are
+/// untouched.
+pub fn parse_html_with_scripting(html: &str, scripting_enabled: bool) -> Document {
+    let mut options = html5ever::ParseOpts::default();
+    options.tree_builder.scripting_enabled = scripting_enabled;
+    let parser = html5ever::parse_document(HtmlSink::default(), options);
+    let mut document = parser.one(html);
+    document.set_scripting_enabled(scripting_enabled);
+    document
 }

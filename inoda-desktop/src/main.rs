@@ -16,32 +16,42 @@
 //! but not yet applied (2.11 — only inline `<style>` applies, so pages still
 //! render as unstyled flow on white).
 //!
-//! Task 1.9a attaches the first script runtime to the pipeline: after parse,
-//! when scripting is on and the document actually contains `<script>`
-//! elements, the shell sets the document URL and calls `JsEngine::attach`
-//! (executing inline scripts, then the DOMContentLoaded/load dispatches)
-//! before discovery, so script mutations flow through the standard style ->
-//! layout -> render path. Script-less pages and `--no-script` never allocate
-//! the runtime (no QuickJS runtime — a real RAM win on target, per the
-//! locked resource-first policy). An attach failure degrades to the
-//! no-runtime rendering path (logged through the console sink; the document
-//! is still readable). `--no-script` (scripting on by default; cohort C
-//! needs scripts) also threads the html5ever scripting flag so `<noscript>`
-//! content parses and renders as elements. The runtime integration:
-//! `pump()` runs each frame so `setTimeout` works; left-clicks dispatch JS
-//! `click` events alongside the `InputHal::pointer` focus path (click
-//! tier-merge; keyboard stays engine-state-only, 1.10); the shell's
+//! Task 1.9a attaches the first script runtime to the pipeline: when
+//! scripting is on and the document actually contains `<script>` elements,
+//! the shell calls `JsEngine::attach` (executing inline scripts, then the
+//! DOMContentLoaded/load dispatches) so script mutations flow through the
+//! standard style -> layout -> render path. Script-less pages and
+//! `--no-script` never allocate the runtime (no QuickJS runtime — a real RAM
+//! win on target, per the locked resource-first policy). An attach failure
+//! degrades to the no-runtime rendering path (logged through the console
+//! sink; the document is still readable). `--no-script` (scripting on by
+//! default; cohort C needs scripts) also threads the html5ever scripting
+//! flag so `<noscript>` content parses and renders as elements. The runtime
+//! integration: `pump()` runs each frame so `setTimeout` works; left-clicks
+//! dispatch JS `click` events alongside the `InputHal::pointer` focus path
+//! (click tier-merge; keyboard stays engine-state-only, 1.10); the shell's
 //! `NavigationHal` implementation only enqueues (`location.reload`/`assign`/
-//! href-set), and the window loop drains the queue between frames (pinned
-//! order: input -> pump() timers -> drain navigation -> draw), with reload
-//! re-rendering at scroll 0 (a fresh document; restoration is 5.28). A
-//! boot-time navigation is drained by the loop before the first meaningful
-//! frame (one extra rebuild — acceptable). Headless paths (`--screenshot`,
-//! `--dump-*`) attach the runtime too when scripting is on and scripts
-//! exist, executing scripts before dumping/rendering — but they pump no
-//! timers and drain no navigation: a one-shot capture neither advances
-//! timers nor performs navigation, and a script navigating during headless
-//! attach enqueues into a queue nothing drains.
+//! href-set), and the window loop drains the queue between frames, with
+//! reload re-rendering at scroll 0 (a fresh document; restoration is 5.28).
+//! A boot-time navigation is drained by the loop before the first meaningful
+//! frame (one extra rebuild — acceptable).
+//!
+//! Task 1.9b wires external and dynamic scripts into the same pipeline. The
+//! load order is parse -> set URL -> discover -> deliver (settle) -> attach
+//! -> style: the resource pass runs before the runtime attaches, so external
+//! script bytes are stored on their elements and the boot pass executes them
+//! — inline and external scripts share one merged document-order pass —
+//! before DOMContentLoaded. The shell keeps the file loader alive for the
+//! page: `PageRenderState` holds the same `Rc<FileResourceLoader>` the
+//! runtime uses, and the window loop delivers queued completions once per
+//! frame (pinned order: input -> pump() -> deliver -> drain navigation ->
+//! draw), so a dynamically inserted script loads and executes while the page
+//! lives. The file loader reads local files synchronously inside the frame
+//! (a shell simplification bounded by fixture sizes; the OS shell owns async
+//! transport). Headless captures keep the one-shot semantics: they execute
+//! boot scripts (external included) but never pump, so a dynamically inserted
+//! script is requested but never loaded (documented asymmetry). `--dump-dom`
+//! runs the same discover -> deliver -> attach order as the other paths.
 //!
 //! Task 1.7 wires document scrolling: the mouse wheel, PageUp/PageDown, and
 //! the Up/Down arrows funnel through `InputHal::scroll` with shell-computed
@@ -131,7 +141,8 @@ const LOADING_FRAMES: usize = 120;
 /// A queued navigation request (plan task 1.9a). The shell's
 /// `NavigationHal` implementation only enqueues (the pinned re-entrancy
 /// rule: no pipeline work inside JS execution); the interactive loop drains
-/// between frames (order: input -> `pump()` timers -> drain -> draw).
+/// between frames (order: input -> `pump()` -> resource delivery -> drain
+/// -> draw).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NavigationRequest {
     Reload,
@@ -193,6 +204,10 @@ struct LoadedDocument {
     /// The current document path, shared with the `NavigationHal` impl so a
     /// queued reload resolves to the current path at drain time.
     current_path: Rc<RefCell<String>>,
+    /// The file-backed resource loader for this document (task 1.9b). The
+    /// same handle goes to the script runtime, so dynamically inserted
+    /// scripts queue requests into the loader the shell delivers each frame.
+    loader: Rc<FileResourceLoader>,
     load: LoadStats,
 }
 
@@ -570,32 +585,34 @@ impl PageRenderStats {
     }
 }
 
-/// Load a document through the task-1.26 settle boundary plus the task-1.9a
-/// runtime attach:
-/// read file -> parse (scripting flag known) -> [attach runtime + execute
-/// inline scripts] -> `discover_resources(&loader)` -> deliver queued
-/// completions -> (stylesheet set settled) -> style.
+/// Load a document through the task-1.26 settle boundary plus the
+/// task-1.9a/1.9b runtime attach:
+/// read file -> parse (scripting flag known) -> set URL ->
+/// `discover_resources(&loader)` -> deliver queued completions (stylesheet
+/// set settled) -> [attach runtime + execute inline and external scripts] ->
+/// style.
 ///
 /// The runtime attaches only when scripting is on AND the parsed document
 /// actually contains script elements; script-less pages and `--no-script`
-/// never allocate it (a real RAM win on target). When it attaches, the shell
-/// sets the document URL before `JsEngine::attach` (so boot scripts observe
-/// `location.href`) and clones the engine's own document from there on. An
-/// attach failure (`Err`: runtime/context init) degrades, never fails the
-/// page: the error is logged through the console sink and the file is
-/// re-parsed onto the no-runtime rendering path — the document is still
-/// readable without scripts, and the failure happened before any script
-/// executed, so the fresh parse is semantically identical (the corpus
-/// degradation lesson: a broken script layer must not take the page down).
+/// never allocate it (a real RAM win on target). The shell sets the document
+/// URL before discovery (so boot scripts observe `location.href`) and clones
+/// the engine's own document from there on. The order flip is deliberate:
+/// the resource pass must store external script bytes before the boot pass
+/// reads them. An attach failure (`Err`: runtime/context init) degrades,
+/// never fails the page: the error is logged through the console sink and
+/// the file is re-parsed onto the no-runtime rendering path with its own
+/// discover + deliver pass — the document is still readable without scripts,
+/// and the failure happened before any script executed, so the fresh parse
+/// is semantically identical (the corpus degradation lesson: a broken script
+/// layer must not take the page down).
 ///
 /// The `Document` lives in an `Rc<RefCell<Document>>` in both cases
 /// (headless commands use a local one and settle before rendering; the
 /// interactive loop keeps it across frames). The file loader completes every
 /// discovered request before this returns, so the stylesheet set is settled
 /// — a failure settles too (fail-open, rendered unstyled). The fetched CSS
-/// is stored but not applied until task 2.11; script bytes are stored for
-/// 1.9b (external scripts are skipped silently in 1.9a) and images (4.x)
-/// only store.
+/// is stored but not applied until task 2.11; external script bytes are
+/// executed by the boot pass (task 1.9b) and images (4.x) only store.
 fn load_document(path: &str, scripting: bool) -> Result<LoadedDocument, String> {
     let read_started = Instant::now();
     let html_text = std::fs::read_to_string(path)
@@ -613,44 +630,54 @@ fn load_document(path: &str, scripting: bool) -> Result<LoadedDocument, String> 
 
     let pending_navigation: Rc<RefCell<Option<NavigationRequest>>> = Rc::new(RefCell::new(None));
     let current_path: Rc<RefCell<String>> = Rc::new(RefCell::new(path.to_string()));
+    let loader = Rc::new(FileResourceLoader::for_document(path));
+
+    // Task 1.9b order flip: discovery and delivery run before the runtime
+    // attaches, so external script bytes are stored on their elements and
+    // the boot pass can execute them before DOMContentLoaded. Discovery
+    // borrows the document mutably; the loader queues during request() and
+    // every completion lands after discovery returns.
+    document.set_url(path);
+    let resources_started = Instant::now();
+    {
+        document.discover_resources(loader.as_ref());
+        loader.deliver_all(&mut document);
+        debug_assert!(
+            document.stylesheets_settled(),
+            "the file loader must complete every discovered stylesheet"
+        );
+    }
+    let resources_ms = resources_started.elapsed().as_secs_f64() * 1000.0;
 
     let (document, engine) = if should_attach_runtime(&document, scripting) {
-        document.set_url(path);
         let navigation = Rc::new(RefCell::new(ShellNavigation {
             pending: pending_navigation.clone(),
         }));
-        match inoda_core::js::JsEngine::attach(document, Some(navigation)) {
+        let loader_dyn: Rc<dyn inoda_core::ResourceLoader> = loader.clone();
+        match inoda_core::js::JsEngine::attach(document, Some(navigation), Some(loader_dyn)) {
             Ok(attached) => (attached.document.clone(), Some(attached)),
             Err(error) => {
                 println!(
                     "[JS console.error] script runtime attach failed, rendering without \
                      scripts: {error}"
                 );
-                (
-                    Rc::new(RefCell::new(inoda_core::html::parse_html(&html_text))),
-                    None,
-                )
+                // The failed attempt consumed the first document (and its
+                // discovery pass), so the fallback re-parses and runs its own
+                // discover + deliver pass over the fresh document.
+                let mut fallback = if scripting {
+                    inoda_core::html::parse_html(&html_text)
+                } else {
+                    inoda_core::html::parse_html_with_scripting(&html_text, false)
+                };
+                fallback.set_url(path);
+                fallback.discover_resources(loader.as_ref());
+                loader.deliver_all(&mut fallback);
+                (Rc::new(RefCell::new(fallback)), None)
             }
         }
     } else {
         (Rc::new(RefCell::new(document)), None)
     };
-
-    // Discovery borrows the document mutably; the loader queues during
-    // request() and every completion lands after discovery returns. The
-    // engine (when attached) shares the same Rc and runs no code here.
-    let resources_started = Instant::now();
-    let loader = FileResourceLoader::for_document(path);
-    {
-        let mut doc = document.borrow_mut();
-        doc.discover_resources(&loader);
-        loader.deliver_all(&mut doc);
-        debug_assert!(
-            doc.stylesheets_settled(),
-            "the file loader must complete every discovered stylesheet"
-        );
-    }
-    let resources_ms = resources_started.elapsed().as_secs_f64() * 1000.0;
 
     // Clone the document's inline stylesheet so the mutable document borrow
     // and the stylesheet borrow do not conflict during the cascade.
@@ -667,6 +694,7 @@ fn load_document(path: &str, scripting: bool) -> Result<LoadedDocument, String> 
         engine,
         pending_navigation,
         current_path,
+        loader,
         load: LoadStats {
             parse: ParseStats {
                 source_bytes,
@@ -679,18 +707,58 @@ fn load_document(path: &str, scripting: bool) -> Result<LoadedDocument, String> 
     })
 }
 
-/// Task 0.6 end-to-end wiring: file -> parse -> [runtime attach + inline
-/// scripts] -> discover -> settle -> style -> layout -> draw (headless;
-/// no timers are pumped and no navigation is drained in single-shot mode).
+/// Headless DOM dump (task 1.9b): read -> parse -> [discover -> deliver ->
+/// attach] -> dump.
+///
+/// The dump path discovers resources before the runtime attaches, so
+/// external scripts execute with their stored bytes exactly like the
+/// interactive and screenshot paths. The attach-failure fallback stays
+/// discovery-free: a dump needs no subresources.
+fn dump_dom_document(path: &str, scripting: bool) -> Result<String, String> {
+    let html = std::fs::read_to_string(path)
+        .map_err(|error| format!("could not read {path}: {error}"))?;
+    let mut document = if scripting {
+        inoda_core::html::parse_html(&html)
+    } else {
+        inoda_core::html::parse_html_with_scripting(&html, false)
+    };
+    if !should_attach_runtime(&document, scripting) {
+        return Ok(inoda_core::dom::dump_dom(&document));
+    }
+    document.set_url(path);
+    let loader = Rc::new(FileResourceLoader::for_document(path));
+    document.discover_resources(loader.as_ref());
+    loader.deliver_all(&mut document);
+    let loader_dyn: Rc<dyn inoda_core::ResourceLoader> = loader.clone();
+    match inoda_core::js::JsEngine::attach(document, None, Some(loader_dyn)) {
+        Ok(engine) => Ok(inoda_core::dom::dump_dom(&engine.document.borrow())),
+        Err(error) => {
+            println!(
+                "[JS console.error] script runtime attach failed, dumping without scripts: {error}"
+            );
+            let document = if scripting {
+                inoda_core::html::parse_html(&html)
+            } else {
+                inoda_core::html::parse_html_with_scripting(&html, false)
+            };
+            Ok(inoda_core::dom::dump_dom(&document))
+        }
+    }
+}
+
+/// Task 0.6 end-to-end wiring: file -> parse -> discover -> settle -> [runtime
+/// attach + script execution] -> style -> layout -> draw (headless; no timers
+/// are pumped and no navigation is drained in single-shot mode).
 ///
 /// Since task 1.26 external stylesheet/script/image URLs are fetched through
 /// the engine's asynchronous ResourceLoader and rendering waits for the
 /// stylesheet set to settle; the fetched CSS is stored but not applied until
-/// task 2.11. Since task 1.9a inline scripts execute during the load (see
-/// `load_document`) when scripting is on and scripts exist; external script
-/// bytes stay stored for 1.9b. The shell paints the white canvas base
-/// because the engine draws only explicit backgrounds — the browser-default
-/// page background is host-side, like the window and event loop themselves.
+/// task 2.11. Since task 1.9b inline and external scripts execute during the
+/// load (see `load_document`) when scripting is on and scripts exist; a
+/// dynamically inserted script is requested but never loaded in a one-shot
+/// capture (no pump). The shell paints the white canvas base because the
+/// engine draws only explicit backgrounds — the browser-default page
+/// background is host-side, like the window and event loop themselves.
 fn render_page(path: &str, scripting: bool) -> Result<Pixmap, String> {
     render_page_detailed(path, None, false, scripting).map(|(pixmap, _)| pixmap)
 }
@@ -860,11 +928,15 @@ struct PageRenderState {
     engine: Option<inoda_core::js::JsEngine>,
     /// Shared pending-navigation cell with the shell's `NavigationHal` impl
     /// (task 1.9a): the callbacks only enqueue, and the window loop drains
-    /// between frames (input -> pump() timers -> drain -> draw).
+    /// between frames (input -> pump() -> delivery -> drain -> draw).
     pending_navigation: Rc<RefCell<Option<NavigationRequest>>>,
     /// The current document path, shared with the `NavigationHal` impl so a
     /// queued reload resolves to the current path at drain time.
     current_path: Rc<RefCell<String>>,
+    /// The file-backed resource loader for this page (task 1.9b). The
+    /// interactive loop delivers queued completions once per frame, so
+    /// dynamically inserted scripts load and execute while the page lives.
+    loader: Rc<FileResourceLoader>,
     /// The scripting permission this page loaded with (a drained
     /// reload/assign re-loads with the same flag).
     scripting: bool,
@@ -872,9 +944,9 @@ struct PageRenderState {
 
 impl PageRenderState {
     /// Stages up to the settle boundary, attaching the runtime when the
-    /// document is scripted (task 1.9a): read -> parse -> [attach + inline
-    /// scripts] -> discover -> deliver (settle) -> style. Layout and drawing
-    /// happen in `render`, after the stylesheet set has settled.
+    /// document is scripted (tasks 1.9a and 1.9b): read -> parse -> discover
+    /// -> deliver (settle) -> [attach + script execution] -> style. Layout
+    /// and drawing happen in `render`, after the stylesheet set has settled.
     fn load_with_scripting(path: &str, scripting: bool) -> Result<Self, String> {
         let loaded = load_document(path, scripting)?;
         Ok(Self {
@@ -885,6 +957,7 @@ impl PageRenderState {
             engine: loaded.engine,
             pending_navigation: loaded.pending_navigation,
             current_path: loaded.current_path,
+            loader: loaded.loader,
             scripting,
         })
     }
@@ -1388,6 +1461,18 @@ fn run_window(mut screen: Screen) {
                     engine.pump();
                 }
 
+                // Resource delivery (task 1.9b, pinned order: input ->
+                // pump() -> deliver -> drain navigation -> draw): the pump
+                // issues targeted requests for dynamically inserted scripts;
+                // the loader completes them here, and the next pump executes
+                // the ready script. The file loader reads local files
+                // synchronously inside the frame (a shell simplification
+                // bounded by fixture sizes; the OS shell owns async I/O).
+                {
+                    let mut doc = state.document.borrow_mut();
+                    state.loader.deliver_all(&mut doc);
+                }
+
                 // Navigation drain (task 1.9a, pinned order: input -> pump()
                 // timers -> drain -> draw): the callbacks only enqueued, so
                 // the drain happens here, outside JS execution. The request
@@ -1502,37 +1587,12 @@ fn main() {
     let scripting = !args.contains(&"--no-script".to_string());
     args.retain(|arg| arg != "--no-script");
     if args.len() == 2 && args[0] == "--dump-dom" {
-        return match std::fs::read_to_string(&args[1]) {
-            Ok(html) => {
-                // Headless attach (task 1.9a): execute inline scripts before
-                // dumping when scripting is on and scripts exist. A one-shot
-                // capture pumps no timers and drains no navigation.
-                let mut document = if scripting {
-                    inoda_core::html::parse_html(&html)
-                } else {
-                    inoda_core::html::parse_html_with_scripting(&html, false)
-                };
-                if should_attach_runtime(&document, scripting) {
-                    document.set_url(&args[1]);
-                    match inoda_core::js::JsEngine::attach(document, None) {
-                        Ok(engine) => {
-                            print!("{}", inoda_core::dom::dump_dom(&engine.document.borrow()));
-                        }
-                        Err(error) => {
-                            println!(
-                                "[JS console.error] script runtime attach failed, dumping \
-                                 without scripts: {error}"
-                            );
-                            let document = inoda_core::html::parse_html(&html);
-                            print!("{}", inoda_core::dom::dump_dom(&document));
-                        }
-                    }
-                } else {
-                    print!("{}", inoda_core::dom::dump_dom(&document));
-                }
+        return match dump_dom_document(&args[1], scripting) {
+            Ok(dump) => {
+                print!("{dump}");
             }
             Err(error) => {
-                eprintln!("could not read {}: {error}", args[1]);
+                eprintln!("inoda-desktop: {error}");
                 std::process::exit(1);
             }
         };
@@ -2434,5 +2494,89 @@ mod runtime_tests {
         );
         drop(Rc::clone(&engine.document));
         let _ = std::fs::remove_file(path);
+    }
+
+    const EXTERNAL_FIXTURE: &str = "../fixtures/scripts/S-01-external-script-mutation/index.html";
+    const DYNAMIC_FIXTURE: &str = "../fixtures/scripts/S-02-dynamic-script-mutation/index.html";
+
+    #[test]
+    fn external_script_fixture_mutates_the_dom_during_load() {
+        // The discover -> deliver -> attach order means the external script's
+        // bytes are stored before the boot pass reads them.
+        let state = PageRenderState::load_with_scripting(EXTERNAL_FIXTURE, true).expect("load");
+        let dump = inoda_core::dom::dump_dom(&state.document.borrow());
+        assert!(
+            dump.contains("data-executed=\"yes\""),
+            "the external script mutated the DOM: {dump}"
+        );
+    }
+
+    #[test]
+    fn headless_render_shows_the_external_script_mutation() {
+        let scripted = super::render_page(EXTERNAL_FIXTURE, true).expect("scripted render");
+        let inert = super::render_page(EXTERNAL_FIXTURE, false).expect("inert render");
+        assert_ne!(
+            scripted.data(),
+            inert.data(),
+            "the external script's mutation must reach the rendered frame"
+        );
+    }
+
+    #[test]
+    fn dump_dom_path_executes_external_scripts() {
+        let dump = super::dump_dom_document(EXTERNAL_FIXTURE, true).expect("dump");
+        assert!(
+            dump.contains("data-executed=\"yes\""),
+            "the dump path runs the same discover -> deliver -> attach order: {dump}"
+        );
+        let inert = super::dump_dom_document(EXTERNAL_FIXTURE, false).expect("dump");
+        assert!(
+            !inert.contains("data-executed=\"yes\""),
+            "scripting off leaves the page inert"
+        );
+    }
+
+    #[test]
+    fn dynamic_script_fixture_executes_within_a_few_frames() {
+        let state = PageRenderState::load_with_scripting(DYNAMIC_FIXTURE, true).expect("load");
+        let before = inoda_core::dom::dump_dom(&state.document.borrow());
+        assert!(
+            !before.contains("data-executed=\"yes\""),
+            "the dynamic script has not run before the first pump"
+        );
+
+        let mut executed = false;
+        for _ in 0..4 {
+            if let Some(engine) = &state.engine {
+                engine.pump();
+            }
+            {
+                let mut doc = state.document.borrow_mut();
+                state.loader.deliver_all(&mut doc);
+            }
+            if let Some(engine) = &state.engine {
+                engine.pump();
+            }
+            let dump = inoda_core::dom::dump_dom(&state.document.borrow());
+            if dump.contains("data-executed=\"yes\"") {
+                executed = true;
+                break;
+            }
+        }
+        assert!(
+            executed,
+            "the dynamically inserted script must load and execute within a few frames"
+        );
+    }
+
+    #[test]
+    fn headless_capture_does_not_execute_dynamic_scripts() {
+        // Documented asymmetry: a one-shot capture never pumps, so a
+        // dynamically inserted script is requested but never loaded.
+        let dump = super::dump_dom_document(DYNAMIC_FIXTURE, true).expect("dump");
+        assert!(
+            !dump.contains("data-executed=\"yes\""),
+            "headless captures execute boot scripts only: {dump}"
+        );
     }
 }

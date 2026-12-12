@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+<head>
+<title>Dynamic script mutation</title>
+</head>
+<body>
+<div id="stash" style="display:none"><p id="payload">dynamic script ran</p></div>
+<script>
+// Task 1.9b fixture: ordinary page APIs (document.body.appendChild and
+// element.appendChild) do not exist yet -- plan task 5.7 owns the tree
+// APIs -- so the dynamic insertion uses the currently reachable pattern.
+var s = document.createElement('script');
+s.setAttribute('src', 'dynamic-script.js');
+document.appendChild(document._documentRootRaw(), s);
+</script>
+</body>
+</html>

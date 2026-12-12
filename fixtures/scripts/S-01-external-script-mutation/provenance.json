@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-12-12",
+    "method":  "hand-authored",
+    "cohort":  "scripts",
+    "spec":  "https://html.spec.whatwg.org/multipage/scripting.html#scripting (classic external script execution)",
+    "index_sha256":  "535b0643aa7706660555b66388ee1429134d724f41f82feb9b21e97c08668a10",
+    "files":  [
+                  { "path": "external-script.js", "sha256": "7ca9e386f45a3e5242763fea6aee7b27c22eb3c2bf2c9c8852f9cf9e4833cb14" }
+              ],
+    "notes":  "Synthetic task-1.9b fixture: the external script mutates the DOM during the boot pass, proving the discover -> deliver -> attach order end to end."
+}

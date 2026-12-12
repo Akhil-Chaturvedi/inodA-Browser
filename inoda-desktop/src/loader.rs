@@ -7,6 +7,14 @@
 //! re-entrant completions inside `request()` are forbidden (they would
 //! double-borrow the shell's `Rc<RefCell<Document>>`).
 //!
+//! Since task 1.9b the shell shares one `Rc<FileResourceLoader>` between the
+//! page and the script runtime: the runtime issues targeted requests for
+//! dynamically inserted scripts through the same queue, and the window loop
+//! calls `deliver_all` once per frame (pinned order: input -> `pump()` ->
+//! deliver -> drain navigation -> draw). A frame delivery reads local files
+//! synchronously — a shell simplification bounded by fixture sizes; the OS
+//! shell owns async transport (task 6.3).
+//!
 //! Transport is shell-owned: this loader reads local files only. It joins
 //! fixture-relative paths against the loaded document's directory; absolute
 //! `http(s)://`, protocol-relative `//`, root-relative `/...`, and any other

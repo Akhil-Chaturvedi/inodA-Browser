@@ -13,21 +13,23 @@ html::parse_html()          -- html5ever 0.40 WHATWG tree construction, streamed
   |                            <style> tag mutations set document.styles_dirty = true
   |
   v
-JsEngine::attach()          -- task 1.9a, only when scripting is on AND the parsed
-   |                            document contains <script> elements (script-less
-  |                            pages skip this stage and never allocate a runtime):
-  |                            sets Document::url, executes eligible inline scripts
-  |                            (readyState "interactive"), dispatches
-  |                            DOMContentLoaded at the document, then "complete" +
-  |                            the window-targeted load event; script mutations
-  |                            mark Document::dirty for the content-dirt rerender
-  v
 Document::discover_resources() -- one arena walk hands link[rel=stylesheet] href,
    |                            script[src], and img[src] to the host's
-  |                            ResourceLoader with engine-issued ResourceIds; the
-  |                            host completes each through resource_ready after
-  |                            discovery returns and the stylesheet set settles
-  v
+   |                            ResourceLoader with engine-issued ResourceIds; the
+   |                            host completes each through resource_ready after
+   |                            discovery returns and the stylesheet set settles
+   v
+JsEngine::attach()          -- tasks 1.9a/1.9b, only when scripting is on AND the
+   |                            parsed document contains <script> elements (script-less
+   |                            pages skip this stage and never allocate a runtime):
+   |                            Document::url is already set, the boot pass executes
+   |                            eligible inline and external scripts in one merged
+   |                            document-order pass (readyState "interactive"), then
+   |                            dispatches DOMContentLoaded at the document, then
+   |                            "complete" + the window-targeted load event; script
+   |                            mutations mark Document::dirty for the content-dirt
+   |                            rerender
+   v
 css::compute_styles()       -- iterative stack-based traversal (no recursion),
   |                            resolves specificity against StyleSheet hash-map buckets,
   |                            evaluates combinators by walking parent pointers,
@@ -65,9 +67,30 @@ After `layout::compute_layout()`, `layout::dump_layout()` emits the same node id
 
 The host completes each request through `Document::resource_ready(id, Result<Vec<u8>, ResourceError>)` **after discovery returns** — re-entrant completions inside `request()` would double-borrow the document's `RefCell` and panic. The contract is exactly one completion per request; unknown or already-completed ids are ignored. Results are stored per element in `ElementData::resource` (no kind is stored; the tag provides context), and `Document::stored_resource_bytes()` reports the stored byte capacity (success byte capacity, failure message length) as a separate portable estimate.
 
-**Rendering gate:** `Document` tracks the outstanding-stylesheet count; `stylesheets_settled()` is true once every discovered stylesheet has completed, success or failure (fail-open: a failed stylesheet settles as rendered-unstyled). Because of the one-completion contract, no stylesheet completion can arrive after settle, so there is no re-style-on-late-completion path; late image/script completions store silently. A completion whose element was freed mid-flight drops its bytes but still settles the counter (the arena's generational check rejects the stale index). No byte caps exist at this level (stylesheet caps are 2.26, script caps 1.16, image working-set 4.4) and there are no timeouts: settle is guaranteed by the contract, which the host honors for every discovered URL.
+**Rendering gate:** `Document` tracks the outstanding-stylesheet count; `stylesheets_settled()` is true once every discovered stylesheet has completed, success or failure (fail-open: a failed stylesheet settles as rendered-unstyled). Because of the one-completion contract, no stylesheet completion can arrive after settle, so there is no re-style-on-late-completion path; late image completions store silently, and late script completions enter the dynamic script queue. A completion whose element was freed mid-flight drops its bytes but still settles the counter (the arena's generational check rejects the stale index). No byte caps exist at this level (stylesheet caps are 2.26, script caps 1.16, image working-set 4.4) and there are no timeouts: settle is guaranteed by the contract, which the host honors for every discovered URL.
 
-Scope boundary: fetching and storing only. Applying fetched CSS is 2.11, executing scripts is 1.9, decoding images is 4.x, URL resolution (`url` crate, `<base href>`) is 1.13. The desktop shell consumes this contract immediately over local fixture paths, so the path is exercised end-to-end (`--mem`'s `stored_resource_bytes` shows A-1's fetched bytes).
+Scope boundary: fetching and storing only for CSS and images; script bytes are consumed by the task-1.9b boot and dynamic paths. Applying fetched CSS is 2.11, decoding images is 4.x, URL resolution (`url` crate, `<base href>`) is 1.13. The desktop shell consumes this contract immediately over local fixture paths, so the path is exercised end-to-end (`--mem`'s `stored_resource_bytes` shows A-1's fetched bytes). A scripting-off document skips `Script` discovery entirely: bytes that can never execute are never fetched.
+
+## Script execution (inline, external, dynamic)
+
+`JsEngine::attach(document, navigation, resource_loader)` is the pipeline attach point. The host sets the document URL and settles the resource pass **before** attaching, so external script bytes are stored on their elements when the boot pass reads them.
+
+**Boot pass:** one arena-order walk collects the eligible scripts. Inline scripts contribute their raw-text children; `src`-bearing scripts are external and contribute the bytes stored by the resource pass (read at execution time, one leading UTF-8 BOM stripped, the rest decoded lossily because charset handling is task 1.12). Eligibility is `type` absent or a JavaScript MIME compared ASCII case-insensitively; `module` and other types are skipped with a warning (no ESM). A missing or failed resource warns and skips; a throwing script is caught at the boundary, recorded in `JsEngine::boot_script_errors`, and boot continues. Template subtrees are inert: their scripts are never collected, never fetched, and never executed — and a script later moved out of a template is treated as a fresh dynamic script. `defer` and `async` are parsed and ignored for ordering: every parser-inserted script runs in document order before `DOMContentLoaded` (`defer` matches the spec exactly, classic inherits the post-parse divergence, `async` diverges from arrival order).
+
+**Dynamic path:** the document owns the state machine and the two FIFOs:
+
+```
+Document {
+    runtime_attached: bool,          // set when a runtime is constructed (scripting on only)
+    script_states: HashMap<NodeId, ScriptState>,  // Candidate -> InFlight -> Ready -> Started
+    candidate_scripts: Vec<NodeId>,  // insertion order: requests
+    ready_dynamic_scripts: Vec<NodeId>, // completion order: executions
+}
+```
+
+`Document::append_child` marks the `script[src]` elements of an inserted subtree, and the JS `setAttribute` native marks a script after a successful `src` write; both are gated on `runtime_attached`, so parser insertions (which precede the runtime) never become load candidates and a scripting-off document never requests one. `JsEngine::pump` issues the targeted requests through the host loader, and the next pump executes the scripts whose bytes arrived — in completion order, which is the arrival order dynamic classic scripts use. `Started` is terminal: a script is never re-requested or re-executed, whether it succeeded, failed, or was skipped. The 60-tick garbage-collection sweep prunes state entries whose nodes no longer exist.
+
+**Reachability caveat:** the JS surface can insert a node only through `document.appendChild(document._documentRootRaw(), node)` — `document.body` and the element-level tree APIs belong to task 5.7 — so the dynamic path is engine-complete but not yet reachable by ordinary page code.
 
 ## Host HAL and viewport contract
 
@@ -85,7 +108,7 @@ Phase 0 does not capture live session state, serialize it, persist it, or restor
 
 JavaScript execution is separate from the rendering pipeline. DOM nodes exposed to JS carry a `js_handles` reference count. QuickJS wrapper objects are tracked by a `FinalizationRegistry`; when GC'd, they decrement the `js_handles` count for the corresponding Rust arena node. `remove_child` proactively wipes detached subtrees that have zero JS handles; otherwise, detached nodes are reclaimed by the batched `collect_garbage()` sweep.
 
-JS mutations set `document.dirty = true`. The host application is responsible for checking `dirty` and re-running `compute_styles`, `compute_layout`, and `draw_layout_tree` after JS mutations. Timer callbacks registered via `setTimeout` or `setInterval` fire only when the host calls `JsEngine::pump()`. `pump()` runs the QuickJS job queue with a cap of `MAX_JOBS_PER_PUMP = 1024` to prevent microtask starvation from infinite Promise chains. It returns `(u32, bool)`: the number of timers fired and whether pending jobs remain. Every 60 ticks, `document.collect_garbage()` is called to clear the batched deletion queue and reclaim memory from detached, unreferenced nodes.
+JS mutations set `document.dirty = true`. The host application is responsible for checking `dirty` and re-running `compute_styles`, `compute_layout`, and `draw_layout_tree` after JS mutations. Timer callbacks registered via `setTimeout` or `setInterval` fire only when the host calls `JsEngine::pump()`. `pump()` drains the script queues first (targeted requests for dynamic candidates, then execution of the scripts whose bytes arrived), then runs the QuickJS job queue with a cap of `MAX_JOBS_PER_PUMP = 1024` to prevent microtask starvation from infinite Promise chains. It returns `(u32, bool)`: the number of timers fired and whether pending jobs remain. Every 60 ticks, `document.collect_garbage()` is called to clear the deletion queue, prune script-state entries for freed nodes, and reclaim memory from detached, unreferenced nodes.
 
 ## Data structures
 
@@ -105,6 +128,10 @@ Document {
     next_resource_id: u64,           // private; next ResourceId to issue (starts at 1, 0 never issued)
     resources: HashMap<ResourceId, ResourceRequest>, // private; in-flight id -> element and kind
     pending_stylesheets: usize,      // private; outstanding stylesheets; render gates on zero
+    runtime_attached: bool,          // private; set when a script runtime is constructed
+    script_states: HashMap<NodeId, ScriptState>, // private; per-script execution state
+    candidate_scripts: Vec<NodeId>,  // private; insertion-ordered load candidates
+    ready_dynamic_scripts: Vec<NodeId>, // private; completion-ordered ready scripts
 }
 
 Node = Element(ElementData) | Text(TextData) | Root(RootData)
@@ -259,7 +286,7 @@ Inheritable properties (`color`, `font-size`, and `visibility` since plan task 1
 
 JavaScript object identity (`===`) is enforced via a `_wrapNode` WeakRef cache. Rust traversals (e.g. `parentNode`, `firstChild`) and properties like `tagName` are patched onto the `NodeHandle` prototype as getters using closures that proxy through this cache and the arena. `__nodeRegistry` and `__ephemeralRegistry` are both `FinalizationRegistry` instances keyed by the raw `[u32 index, u64 generation]` array: canonical wrappers use the former (delete WeakRef map entry, then `_garbageCollectNodeRaw`); ephemeral duplicate raw wrappers created on cache hits use the latter (only `_garbageCollectNodeRaw`), pairing each `js_handles += 1` from raw getters with exactly one GC callback. `NodeHandle` itself contains no heap-allocated strings, only raw arena identifiers.
 
-`JsEngine::pump()` executes pending JavaScript jobs (microtasks/promises) with a cap of `MAX_JOBS_PER_PUMP = 1024` to prevent infinite Promise chains from starving the host event loop. It returns `(u32, bool)`: the number of timers fired and whether pending jobs remain (the host should call `pump()` again if `has_more` is true). Every 60 ticks, `document.collect_garbage()` is called to clear the batched deletion queue.
+`JsEngine::pump()` drains the script queues first: it issues targeted requests for dynamic script candidates through the host `ResourceLoader` the engine holds, then executes the scripts whose bytes arrived (completion order). It then executes pending JavaScript jobs (microtasks/promises) with a cap of `MAX_JOBS_PER_PUMP = 1024` to prevent infinite Promise chains from starving the host event loop. It returns `(u32, bool)`: the number of timers fired and whether pending jobs remain (the host should call `pump()` again if `has_more` is true). Every 60 ticks, `document.collect_garbage()` is called to clear the batched deletion queue and prune script-state entries for freed nodes.
 
 `NodeHandle` does not implement `Drop`. Nodes created by JavaScript persist in the arena until explicitly removed via `removeChild()`. When `removeChild()` detaches a subtree with zero JS handles, the subtree is wiped immediately rather than deferred to `collect_garbage()`. This prevents QuickJS garbage collection from triggering arena mutations on nodes that are still part of the tree.
 

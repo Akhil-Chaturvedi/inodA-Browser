@@ -987,6 +987,12 @@ mod tests {
             loader
         }
 
+        fn with_payload(url: &str, bytes: Vec<u8>) -> Self {
+            let mut loader = Self::new();
+            loader.outcomes.insert(url.to_string(), Ok(bytes));
+            loader
+        }
+
         /// Complete every queued request, honoring per-URL outcomes.
         fn deliver_all(&self, document: &mut Document) {
             let queued = std::mem::take(&mut *self.requests.borrow_mut());
@@ -1325,6 +1331,46 @@ mod tests {
         let mut buffers = std::collections::HashMap::new();
         let root = layout::compute_layout(&mut doc, 240.0, 320.0, &mut fonts, &mut buffers);
         assert!(doc.taffy_tree.layout(root).is_ok());
+    }
+
+    #[test]
+    fn test_a2_external_script_runs_and_throws_at_boot() {
+        // The real A-2 corpus page carries a classic external script. Under
+        // task 1.9b the stored bytes execute during boot; the script throws
+        // at `document.getElementsByClassName` (absent until task 5.15), the
+        // boot boundary records the error, and boot continues.
+        let source = std::fs::read_to_string(
+            "../fixtures/a/A-2-hacker-news-item-thread/index.html",
+        )
+        .expect("read A-2 fixture");
+        let script = std::fs::read(
+            "../fixtures/a/A-2-hacker-news-item-thread/assets/hn.js.85c3c0ea6957",
+        )
+        .expect("read A-2 external script");
+
+        let mut doc = html::parse_html(&source);
+        let loader = QueueLoader::with_payload("assets/hn.js.85c3c0ea6957", script);
+        doc.discover_resources(&loader);
+        loader.deliver_all(&mut doc);
+
+        let engine = js::JsEngine::attach(doc, None, None).expect("attach");
+        assert_eq!(
+            engine.boot_script_errors.len(),
+            1,
+            "the external script's throw is recorded at the boot boundary"
+        );
+        assert!(
+            engine.boot_script_errors[0].contains("Script evaluation failed"),
+            "unexpected boot error: {}",
+            engine.boot_script_errors[0]
+        );
+        assert_eq!(
+            engine
+                .execute_script("document.readyState")
+                .expect("readyState"),
+            "complete",
+            "boot continues past the external script's throw"
+        );
     }
 
     #[test]

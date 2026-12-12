@@ -112,6 +112,20 @@ HTML/text-flow technology. Revisit the substitution only if anonymous old-Reddit
 returns. Cohort-C captures are static snapshots; runtime-JavaScript-built DOM is absent
 by construction, with an owner SingleFile recapture optional after plan task 1.9b.
 
+## Script-behavior corpus
+
+`fixtures/scripts/` holds hand-authored, task-scoped fixtures (not corpus captures, so
+they are not part of any cohort and never enter the measurement protocol). They pin the
+script execution paths that a live corpus page cannot pin deterministically:
+
+| Fixture | Behavior |
+|---|---|
+| S-01-external-script-mutation | a classic external script mutates the DOM during the boot pass, proving the discover -> deliver -> attach order end to end |
+| S-02-dynamic-script-mutation | an inline script inserts a `script[src]` whose file mutates the DOM, proving the pump -> deliver -> pump path in the interactive loop |
+
+Provenance follows the schema above with `"method": "hand-authored"` and a `cohort` of
+`"scripts"`. Extend this corpus only with new script-behavior fixtures plus their tests.
+
 ## Malformed corpus
 
 `fixtures/malformed/` holds 10 hand-authored, spec-derived adversarial fixtures

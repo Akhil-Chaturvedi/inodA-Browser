@@ -110,19 +110,51 @@
 //! Engine-side scrolling (`InputHal::scroll`) dispatches no JS events — the
 //! documented two-tier split; the tiers merge when a runtime attaches (1.9).
 //!
-//! **Script execution, inline (plan task 1.9a):** [`JsEngine::attach`] is
-//! the pipeline attach point (the shell's first runtime integration;
-//! `try_new` stays the bare primitive): it installs the host navigation
-//! callback before boot scripts run, moves `document.readyState` to
-//! `"interactive"`, snapshot-then-executes the eligible inline scripts in
-//! document order, dispatches `DOMContentLoaded` at the document (bubbles —
-//! window bubble listeners fire), moves to `"complete"`, and dispatches
-//! `load` at the window (window-targeted; document-level listeners never
-//! see it). Eligibility: tag `script`, no `src` attribute (external scripts
-//! wait for 1.9b), and `type` absent or `text/javascript`/
-//! `application/javascript` compared ASCII case-insensitively — anything
-//! else, including `module`, is skipped with a `console.warn` (no ESM). A
-//! throwing script is caught at the boundary: logged through the console
+//! **Script execution, inline + external + dynamic (plan tasks 1.9a and
+//! 1.9b):** [`JsEngine::attach`] is the pipeline attach point (the shell's
+//! runtime integration; `try_new` stays the bare primitive): it installs the
+//! host navigation callback and the host resource loader before boot scripts
+//! run, moves `document.readyState` to `"interactive"`, snapshot-then-
+//! executes the eligible scripts in one merged document-order pass, dispatches
+//! `DOMContentLoaded` at the document (bubbles — window bubble listeners
+//! fire), moves to `"complete"`, and dispatches `load` at the window
+//! (window-targeted; document-level listeners never see it). Eligibility:
+//! tag `script`, `type` absent or `text/javascript`/`application/javascript`
+//! compared ASCII case-insensitively — anything else, including `module`, is
+//! skipped with a `console.warn` (no ESM). A `src`-bearing script is
+//! external: its bytes are read at execution time from the element's stored
+//! resource (the task-1.26 loader pass), a leading UTF-8 BOM is stripped,
+//! other bytes are decoded lossily (charset handling is task 1.12), and a
+//! missing or failed resource warns and skips. Template subtrees are inert:
+//! their scripts never execute and never load, and a script moved out of a
+//! template later is treated as a fresh dynamic script.
+//!
+//! `defer` and `async` are parsed and ignored for ordering: every
+//! parser-inserted script (classic, `defer`, `async`) runs in document order
+//! before `DOMContentLoaded`. That matches `defer` exactly; classic scripts
+//! inherit the post-parse divergence documented above; `async` diverges from
+//! the spec's arrival order (unreproducible when every byte is delivered
+//! before the boot pass).
+//!
+//! **Dynamic scripts:** the document owns a per-element state machine
+//! (`Candidate` → `InFlight` → `Ready` → terminal `Started`) plus two
+//! deterministic FIFOs. The insertion hooks live in the document layer:
+//! `Document::append_child` marks `script[src]` elements in the inserted
+//! subtree, and the `setAttribute` native marks a script after a successful
+//! `src` write. `JsEngine::pump` issues the targeted requests, and the next
+//! pump executes the scripts whose bytes arrived — in completion order, which
+//! is the arrival order dynamic classic scripts use. The hooks are gated on a
+//! live runtime (`Document::runtime_attached`), so parser insertions never
+//! become load candidates and a scripting-off document never requests one.
+//! Without a loader a candidate warns once and becomes terminal; it is never
+//! retried. Dynamic script errors are logged through the console sink and
+//! the drain continues (the `boot_script_errors` field stays boot-scoped).
+//! Reachability caveat: the JS surface can insert a node only through
+//! `document.appendChild(document._documentRootRaw(), node)` — `document.body`
+//! and the element-level tree APIs belong to task 5.7 — so the dynamic path
+//! is engine-complete but not yet reachable by ordinary page code.
+//!
+//! A throwing script is caught at the boundary: logged through the console
 //! sink, recorded in `JsEngine::boot_script_errors`, boot continues, and
 //! DCL/load still fire (uncaught errors don't halt parsing; `window.onerror`
 //! is 1.14). `document.write`/`writeln` are polyfill no-ops with a
@@ -161,40 +193,48 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-/// Collects the sources of eligible parser-inserted inline scripts in arena
-/// creation order (creation-order iteration ≈ document order for parser
-/// output). Eligibility (plan task 1.9a): tag = `script`, **no `src`
-/// attribute** (external scripts are skipped silently in 1.9a — 1.9b
-/// consumes the 1.26-stored bytes), and `type` absent or a JS MIME compared
-/// ASCII case-insensitively (`text/javascript`, `application/javascript`);
-/// anything else — including `module` — is skipped with a `console.warn`
-/// (ESM is out of scope). Script text is the concatenation of raw text
-/// children, executed via `execute_script` in document order by
-/// [`JsEngine::attach`]'s snapshot-then-execute boot.
-fn collect_inline_scripts(doc: &Document) -> Vec<String> {
-    let mut sources = Vec::new();
+/// One script scheduled by the boot pass (plan task 1.9b).
+#[derive(Debug)]
+enum BootScript {
+    Inline(String),
+    External(NodeId),
+}
+
+/// Collects the eligible parser-inserted scripts in arena creation order
+/// (creation-order iteration is document order for parser output).
+///
+/// Template subtrees are inert and are skipped entirely. A `src`-bearing
+/// script is collected as an external script and its inline text is ignored;
+/// an inline script contributes the concatenation of its raw-text children.
+/// The `type` attribute must be absent or a JavaScript MIME compared ASCII
+/// case-insensitively (`text/javascript`, `application/javascript`).
+fn collect_boot_scripts(doc: &Document) -> Vec<BootScript> {
+    let mut scripts = Vec::new();
     for (node_id, node) in doc.nodes.iter() {
         let crate::dom::Node::Element(data) = node else {
             continue;
         };
-        if &*data.tag_name != "script" {
+        if &*data.tag_name != "script" || doc.is_in_template_subtree(node_id) {
+            continue;
+        }
+        if !doc.script_type_is_eligible(node_id) {
+            let mime = data
+                .attributes
+                .iter()
+                .find(|(key, _)| key == "type")
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            println!(
+                "[JS console.warn] skipping <script type=\"{mime}\"> (node \
+                 index:generation {}:{}): not a supported JS MIME type; ESM is out of scope",
+                node_id.into_raw_parts().0,
+                node_id.into_raw_parts().1
+            );
             continue;
         }
         if data.attributes.iter().any(|(key, _)| key == "src") {
+            scripts.push(BootScript::External(node_id));
             continue;
-        }
-        if let Some((_, mime)) = data.attributes.iter().find(|(key, _)| key == "type") {
-            let supported = mime.eq_ignore_ascii_case("text/javascript")
-                || mime.eq_ignore_ascii_case("application/javascript");
-            if !supported {
-                println!(
-                    "[JS console.warn] skipping <script type=\"{mime}\"> (node \
-                     index:generation {}:{}): not a supported JS MIME type; ESM is out of scope",
-                    node_id.into_raw_parts().0,
-                    node_id.into_raw_parts().1
-                );
-                continue;
-            }
         }
         let mut source = String::new();
         let mut child = doc.first_child_of(node_id);
@@ -204,9 +244,18 @@ fn collect_inline_scripts(doc: &Document) -> Vec<String> {
             }
             child = doc.next_sibling_of(child_id);
         }
-        sources.push(source);
+        scripts.push(BootScript::Inline(source));
     }
-    sources
+    scripts
+}
+
+/// Decodes stored script bytes for execution. A leading UTF-8 BOM is removed;
+/// other bytes are decoded lossily because charset handling is plan task 1.12.
+fn decode_script_bytes(bytes: &[u8]) -> String {
+    let bytes = bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF][..])
+        .unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Errors from QuickJS runtime setup, Web API registration, dispatch, or script evaluation.
@@ -388,11 +437,17 @@ pub struct JsEngine {
     /// Track start time of the current JS execution block to prevent infinite loops.
     last_start_time: Rc<Cell<Option<Instant>>>,
     /// Uncaught script errors surfaced during the task-1.9a boot (one entry
-    /// per throwing inline script, the same text the console sink printed).
+    /// per throwing script, the same text the console sink printed).
     /// Boot continues past a throwing script and DCL/load still fire, so
     /// this is the host-observable record of what was dropped. Empty for
-    /// `try_new` and for clean boots.
+    /// `try_new` and for clean boots. Dynamic script errors are logged but
+    /// not recorded here: this field is boot-scoped.
     pub boot_script_errors: Vec<String>,
+    /// Host resource loader used for targeted dynamic script requests
+    /// (plan task 1.9b). The engine holds the shared handle so the pump can
+    /// issue requests without an arena walk; the host completes them through
+    /// `Document::resource_ready` after the request returns.
+    resource_loader: Option<Rc<dyn crate::ResourceLoader>>,
     /// Host navigation callback slot (plan task 1.8): the natives created at
     /// init capture this shared cell, so a host can install the callback any
     /// time before scripts run (`set_navigation`; the task-1.9a `attach`
@@ -562,6 +617,8 @@ impl JsEngine {
             .map_err(|e| JsEngineError::RuntimeInit(format!("{e:?}")))?;
         let context = Context::full(&runtime)
             .map_err(|e| JsEngineError::ContextInit(format!("{e:?}")))?;
+        let mut document = document;
+        document.mark_runtime_attached();
 
         let last_start_time: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         {
@@ -587,6 +644,7 @@ impl JsEngine {
             last_start_time,
             navigation: Rc::new(RefCell::new(None)),
             boot_script_errors: Vec::new(),
+            resource_loader: None,
         };
 
         engine.init_web_api()?;
@@ -602,6 +660,15 @@ impl JsEngine {
         *self.navigation.borrow_mut() = Some(navigation);
     }
 
+    /// Installs the host resource loader used for targeted dynamic script
+    /// requests (plan task 1.9b). The task-1.9b `attach` calls this from its
+    /// parameter before boot scripts run, so a boot-time insertion reaches a
+    /// live loader. Without a loader, dynamic candidates warn once and become
+    /// terminal; they are never retried.
+    pub fn set_resource_loader(&mut self, loader: Option<Rc<dyn crate::ResourceLoader>>) {
+        self.resource_loader = loader;
+    }
+
     /// Takes the installed navigation callback out of its shared slot.
     /// Cloning the `Rc` keeps the engine-side slot untouched; the clone is
     /// dropped before any JS callback can run (no native holds a borrow
@@ -612,18 +679,28 @@ impl JsEngine {
         slot.borrow().clone()
     }
 
-    /// Boot entry — the pipeline attach point (plan task 1.9a), built on
-    /// [`JsEngine::try_new`], which stays the bare primitive. Stores the
-    /// navigation callback (so a boot-time `location.reload()` reaches a
-    /// live callback), moves the document to [`ReadyState::Interactive`],
-    /// executes the eligible inline scripts (see
-    /// [`collect_inline_scripts`]) when scripting is enabled, dispatches
+    /// Boot entry — the pipeline attach point (plan tasks 1.9a and 1.9b),
+    /// built on [`JsEngine::try_new`], which stays the bare primitive.
+    /// Stores the navigation callback (so a boot-time `location.reload()`
+    /// reaches a live callback) and the resource loader (so a boot-time
+    /// script insertion reaches a live loader), moves the document to
+    /// [`ReadyState::Interactive`], executes the eligible inline and
+    /// external scripts (see [`collect_boot_scripts`]) in one merged
+    /// document-order pass when scripting is enabled, dispatches
     /// `DOMContentLoaded` at the document (the arena root; bubbles, so
     /// window bubble listeners fire), moves to [`ReadyState::Complete`],
     /// and dispatches `load` at the window via
     /// [`JsEngine::dispatch_window_event`] (window-targeted; document-level
     /// listeners never see it — the window's propagation path is just the
     /// window).
+    ///
+    /// External scripts consume the bytes stored by the task-1.26 resource
+    /// pass at execution time. A missing or failed resource warns and skips;
+    /// a leading UTF-8 BOM is stripped; other bytes are decoded lossily
+    /// because charset handling is plan task 1.12. `defer` and `async` are
+    /// parsed but ignored for ordering: every parser-inserted script runs in
+    /// document order before DCL. Template subtrees are inert and never
+    /// execute.
     ///
     /// A throwing script is caught at this boundary (`execute_script`
     /// surfaces it as `JsEngineError::ScriptEval` and prints nothing
@@ -641,36 +718,78 @@ impl JsEngine {
     pub fn attach(
         document: Document,
         navigation: Option<Rc<RefCell<dyn crate::hal::NavigationHal>>>,
+        resource_loader: Option<Rc<dyn crate::ResourceLoader>>,
     ) -> Result<Self, JsEngineError> {
         let scripting_enabled = document.scripting_enabled();
         let mut engine = JsEngine::try_new(document)?;
         if let Some(navigation) = navigation {
             engine.set_navigation(navigation);
         }
+        engine.set_resource_loader(resource_loader);
         engine
             .document
             .borrow_mut()
             .set_ready_state(crate::dom::ReadyState::Interactive);
 
         if scripting_enabled {
-            // Snapshot first, then execute: collect the eligible sources in
+            // Snapshot first, then execute: collect the eligible scripts in
             // one pass before any of them runs, so a script that mutates the
             // tree mid-boot (e.g. removing a later script element) cannot
-            // desync the walk. The question "does a removed not-yet-executed
-            // script still run?" has no observable browser answer for
-            // parser-inserted inline scripts (browsers execute them at
-            // parse time, before later siblings exist) — snapshot-then-
-            // execute is the simpler defensible rule.
-            let sources = {
+            // desync the walk. Inline and external scripts share the same
+            // document-order pass. Every non-template script is marked
+            // terminal before execution, so a parser script that a boot
+            // script re-inserts is never re-requested or re-executed.
+            let scripts = {
                 let doc = engine.document.borrow();
-                collect_inline_scripts(&doc)
+                collect_boot_scripts(&doc)
             };
-            for source in sources {
-                if let Err(error) = engine.execute_script(&source) {
-                    println!(
-                        "[JS console.error] uncaught error in inline script during boot: {error}"
-                    );
-                    engine.boot_script_errors.push(error.to_string());
+            engine.document.borrow_mut().mark_boot_scripts_started();
+            for script in scripts {
+                let external_node = match &script {
+                    BootScript::External(node_id) => Some(*node_id),
+                    BootScript::Inline(_) => None,
+                };
+                let source = match script {
+                    BootScript::Inline(source) => Ok(source),
+                    BootScript::External(node_id) => {
+                        let doc = engine.document.borrow();
+                        if !doc.script_type_is_eligible(node_id) {
+                            Err("not a supported JS MIME type".to_string())
+                        } else {
+                            match doc.nodes.get(node_id) {
+                                Some(crate::dom::Node::Element(data)) => match &data.resource {
+                                    Some(Ok(bytes)) => Ok(decode_script_bytes(bytes)),
+                                    Some(Err(error)) => {
+                                        Err(format!("resource load failed: {error}"))
+                                    }
+                                    None => Err("no stored resource bytes".to_string()),
+                                },
+                                None => {
+                                    Err("element was removed before execution".to_string())
+                                }
+                                _ => Err("element is no longer a script element".to_string()),
+                            }
+                        }
+                    }
+                };
+                match source {
+                    Ok(source) => {
+                        if let Err(error) = engine.execute_script(&source) {
+                            println!(
+                                "[JS console.error] uncaught error in script during boot: {error}"
+                            );
+                            engine.boot_script_errors.push(error.to_string());
+                        }
+                    }
+                    Err(reason) => {
+                        let (index, generation) = external_node
+                            .map(|node_id| node_id.into_raw_parts())
+                            .unwrap_or((0, 0));
+                        println!(
+                            "[JS console.warn] skipping external <script> (node \
+                             index:generation {index}:{generation}): {reason}"
+                        );
+                    }
                 }
             }
         }
@@ -844,9 +963,11 @@ impl JsEngine {
                         }
                         let mut doc = doc_ref.borrow_mut();
                         let node_id = this.borrow().to_node_id();
+                        let is_src = key == "src";
                         let mut old_id = None;
                         let mut is_class = false;
                         let mut is_style = false;
+                        let mut attribute_written = false;
 
                         if let Some(crate::dom::Node::Element(data)) = doc.nodes.get(node_id) {
                             if key == "class" {
@@ -926,12 +1047,19 @@ impl JsEngine {
                                 }
                                 if !found && data.attributes.len() < crate::dom::MAX_ATTRIBUTES {
                                     data.attributes.push((key, value));
+                                    attribute_written = true;
+                                } else if found {
+                                    attribute_written = true;
                                 }
                             }
                         }
 
                         if let Some(crate::dom::Node::Element(data)) = doc.nodes.get_mut(node_id) {
                             data.styles_dirty = true;
+                        }
+
+                        if is_src && attribute_written {
+                            doc.note_script_candidate(node_id);
                         }
 
                         doc.dirty = true;
@@ -2209,10 +2337,118 @@ impl JsEngine {
     /// Prevents microtask starvation from infinite Promise chains.
     const MAX_JOBS_PER_PUMP: usize = 1024;
 
+    /// Issues targeted resource requests for dynamic script candidates.
+    ///
+    /// The candidate FIFO is drained in insertion order. A candidate without
+    /// an installed loader, or one whose type or source stopped being
+    /// eligible, warns once and becomes terminal; it is never retried.
+    fn drain_script_candidates(&self) {
+        let candidates = {
+            let mut doc = self.document.borrow_mut();
+            doc.take_script_candidates()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let loader = self.resource_loader.clone();
+        for node_id in candidates {
+            let mut doc = self.document.borrow_mut();
+            if !doc.script_state_is(node_id, crate::dom::ScriptState::Candidate) {
+                continue;
+            }
+            if !doc.nodes.contains(node_id) {
+                doc.forget_script(node_id);
+                continue;
+            }
+            if !doc.script_type_is_eligible(node_id) {
+                doc.mark_script_started(node_id);
+                let (index, generation) = node_id.into_raw_parts();
+                println!(
+                    "[JS console.warn] dynamic <script> (node index:generation \
+                     {index}:{generation}) skipped: not a supported JS MIME type"
+                );
+                continue;
+            }
+            let Some(loader) = loader.clone() else {
+                doc.mark_script_started(node_id);
+                let (index, generation) = node_id.into_raw_parts();
+                println!(
+                    "[JS console.warn] dynamic <script> (node index:generation \
+                     {index}:{generation}) ignored: no resource loader attached"
+                );
+                continue;
+            };
+            if !doc.request_script_resource(node_id, loader.as_ref()) {
+                doc.mark_script_started(node_id);
+                let (index, generation) = node_id.into_raw_parts();
+                println!(
+                    "[JS console.warn] dynamic <script> (node index:generation \
+                     {index}:{generation}) ignored: source is no longer eligible"
+                );
+            }
+        }
+    }
+
+    /// Executes dynamic scripts whose resource completions have arrived.
+    ///
+    /// The ready FIFO is drained in completion order, which is the arrival
+    /// order dynamic classic scripts use. The document borrow is dropped
+    /// before every evaluation, and an execution failure is logged without
+    /// stopping the drain.
+    fn drain_ready_dynamic_scripts(&self) {
+        let ready = {
+            let mut doc = self.document.borrow_mut();
+            doc.take_ready_dynamic_scripts()
+        };
+        for node_id in ready {
+            let outcome: Result<String, String> = {
+                let mut doc = self.document.borrow_mut();
+                if !doc.script_state_is(node_id, crate::dom::ScriptState::Ready) {
+                    continue;
+                }
+                if !doc.nodes.contains(node_id) {
+                    doc.forget_script(node_id);
+                    continue;
+                }
+                let result = if !doc.script_type_is_eligible(node_id) {
+                    Err("not a supported JS MIME type".to_string())
+                } else {
+                    match doc.nodes.get(node_id) {
+                        Some(crate::dom::Node::Element(data)) => match &data.resource {
+                            Some(Ok(bytes)) => Ok(decode_script_bytes(bytes)),
+                            Some(Err(error)) => Err(format!("resource load failed: {error}")),
+                            None => Err("no stored resource bytes".to_string()),
+                        },
+                        None => Err("element was removed before execution".to_string()),
+                        _ => Err("element is no longer a script element".to_string()),
+                    }
+                };
+                doc.mark_script_started(node_id);
+                result
+            };
+            match outcome {
+                Ok(source) => {
+                    if let Err(error) = self.execute_script(&source) {
+                        println!("[JS console.error] uncaught error in dynamic script: {error}");
+                    }
+                }
+                Err(reason) => {
+                    let (index, generation) = node_id.into_raw_parts();
+                    println!(
+                        "[JS console.warn] dynamic <script> (node index:generation \
+                         {index}:{generation}) skipped: {reason}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Pump the timer queue. Fires all expired timers whose delay has elapsed.
     /// Returns (number of timers fired, whether pending JS jobs remain).
     /// The host application should call this on each iteration of its event loop.
     pub fn pump(&self) -> (u32, bool) {
+        self.drain_script_candidates();
+        self.drain_ready_dynamic_scripts();
         let now = Instant::now();
         let mut expired = Vec::new();
         let mut rescheduled = Vec::new();
@@ -2356,6 +2592,86 @@ mod tests {
         engine
             .execute_script(&format!("String(globalThis.{name})"))
             .expect("read global")
+    }
+
+    /// Records every resource request without touching the document.
+    #[derive(Default)]
+    struct RecordingLoader {
+        requests: RefCell<Vec<(String, crate::ResourceKind, crate::ResourceId)>>,
+    }
+
+    impl RecordingLoader {
+        fn requests(&self) -> Vec<(String, crate::ResourceKind, crate::ResourceId)> {
+            self.requests.borrow().clone()
+        }
+
+        fn script_urls(&self) -> Vec<String> {
+            self.requests
+                .borrow()
+                .iter()
+                .filter(|(_, kind, _)| *kind == crate::ResourceKind::Script)
+                .map(|(url, _, _)| url.clone())
+                .collect()
+        }
+    }
+
+    impl crate::ResourceLoader for RecordingLoader {
+        fn request(&self, url: &str, kind: crate::ResourceKind, id: crate::ResourceId) {
+            self.requests
+                .borrow_mut()
+                .push((url.to_string(), kind, id));
+        }
+    }
+
+    /// Completes the request recorded for one URL.
+    fn deliver(
+        loader: &RecordingLoader,
+        document: &mut Document,
+        url: &str,
+        result: Result<Vec<u8>, crate::ResourceError>,
+    ) {
+        let id = loader
+            .requests()
+            .into_iter()
+            .find(|(request_url, _, _)| request_url == url)
+            .map(|(_, _, id)| id)
+            .expect("recorded request");
+        document.resource_ready(id, result);
+    }
+
+    /// Builds a document whose parser-inserted external script already has
+    /// stored bytes, then attaches the runtime with the shared loader.
+    fn attach_with_external(
+        html: &str,
+        url: &str,
+        bytes: &[u8],
+    ) -> (JsEngine, Rc<RecordingLoader>) {
+        let mut document = crate::html::parse_html(html);
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+        deliver(&loader, &mut document, url, Ok(bytes.to_vec()));
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+        (engine, loader)
+    }
+
+    fn find_script_with_src(document: &Document, src: &str) -> NodeId {
+        document
+            .nodes
+            .iter()
+            .find_map(|(id, node)| match node {
+                Node::Element(data)
+                    if &*data.tag_name == "script"
+                        && data
+                            .attributes
+                            .iter()
+                            .any(|(key, value)| key == "src" && value == src) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("script with src {src} not found"))
     }
 
     #[test]
@@ -3386,7 +3702,7 @@ mod tests {
              <script>globalThis.__order.push('s2');</script>\
              </body>",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // Script 1 registers the listeners, script 2 runs before DCL fires,
         // DCL fires before load.
@@ -3398,7 +3714,7 @@ mod tests {
         let doc = crate::html::parse_html(
             "<body><script>globalThis.__rsDuringBoot = document.readyState;</script></body>",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // Post-parse execution divergence: scripts run after the tree is
         // built, so they observe "interactive", never "loading".
@@ -3432,7 +3748,7 @@ mod tests {
              </script>\
              </body>",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // DCL dispatches at the document (the arena root): the document
         // listener sees currentTarget === document with the document-endpoint
@@ -3461,7 +3777,7 @@ mod tests {
              </script>\
              </body>",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // load dispatches at the window via dispatch_window_event: target =
         // currentTarget = window, and document-level listeners (capture and
@@ -3485,7 +3801,7 @@ mod tests {
              });</script>\
              </body>",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // The throwing script's earlier work stands; the later scripts and
         // DCL still run.
@@ -3505,27 +3821,579 @@ mod tests {
     }
 
     #[test]
-    fn attach_skips_src_module_and_non_js_mime_scripts() {
-        let doc = crate::html::parse_html(
+    fn attach_executes_stored_external_bytes_and_skips_ineligible_types() {
+        let (engine, loader) = attach_with_external(
             "<body>\
-             <script>globalThis.__ran = 'ran';</script>\
+             <script>globalThis.__ran = ['inline'];</script>\
              <script src=\"external.js\"></script>\
-             <script type=\"module\">globalThis.__ran = 'module-ran';</script>\
-             <script type=\"text/plain\">globalThis.__ran = 'plain-ran';</script>\
+             <script type=\"module\">globalThis.__ran.push('module-ran');</script>\
+             <script type=\"text/plain\">globalThis.__ran.push('plain-ran');</script>\
              <script type=\"TEXT/JAVASCRIPT\">globalThis.__caseRan = 'case-ran';</script>\
              </body>",
+            "external.js",
+            b"globalThis.__ran.push('external');",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
 
-        // External scripts are skipped silently in 1.9a (1.9b consumes the
-        // 1.26-stored bytes); module and non-JS MIME are skipped with a
-        // console.warn; the JS MIME comparison is ASCII case-insensitive.
-        assert_eq!(read_global(&engine, "__ran"), "ran");
+        // The stored bytes now execute; module and non-JS MIME are skipped
+        // with a console.warn; the JS MIME comparison is ASCII
+        // case-insensitive.
+        assert_eq!(read_global(&engine, "__ran"), "inline,external");
         assert_eq!(read_global(&engine, "__caseRan"), "case-ran");
         assert!(
             engine.boot_script_errors.is_empty(),
             "skips are not errors"
         );
+        assert_eq!(loader.script_urls(), vec!["external.js".to_string()]);
+    }
+
+    // ---- Script execution, external + dynamic (plan task 1.9b) ----
+
+    #[test]
+    fn attach_runs_inline_external_inline_in_document_order() {
+        let (engine, _loader) = attach_with_external(
+            "<body>\
+             <script>globalThis.__order = ['inline-1'];</script>\
+             <script src=\"external.js\"></script>\
+             <script>globalThis.__order.push('inline-2');</script>\
+             </body>",
+            "external.js",
+            b"globalThis.__order.push('external');",
+        );
+
+        assert_eq!(read_global(&engine, "__order"), "inline-1,external,inline-2");
+    }
+
+    #[test]
+    fn classic_defer_and_async_scripts_run_before_dcl_in_document_order() {
+        let mut document = crate::html::parse_html(
+            "<body>\
+             <script>globalThis.__order = [];</script>\
+             <script defer src=\"defer.js\"></script>\
+             <script async src=\"async.js\"></script>\
+             <script>globalThis.__order.push('inline');\
+             document.addEventListener('DOMContentLoaded', function() {\
+                globalThis.__order.push('dcl');\
+             });</script>\
+             </body>",
+        );
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+        deliver(
+            &loader,
+            &mut document,
+            "defer.js",
+            Ok(b"globalThis.__order.push('defer');".to_vec()),
+        );
+        deliver(
+            &loader,
+            &mut document,
+            "async.js",
+            Ok(b"globalThis.__order.push('async');".to_vec()),
+        );
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        // defer, async and classic scripts all run in document order before
+        // DOMContentLoaded; the attributes are parsed and ignored for order.
+        assert_eq!(
+            read_global(&engine, "__order"),
+            "defer,async,inline,dcl"
+        );
+    }
+
+    #[test]
+    fn external_script_failure_warns_and_boot_continues() {
+        let mut document = crate::html::parse_html(
+            "<body>\
+             <script src=\"missing.js\"></script>\
+             <script>globalThis.__after = 'ran';</script>\
+             <script>document.addEventListener('DOMContentLoaded', function() {\
+                globalThis.__dcl = 'dcl';\
+             });\
+             window.addEventListener('load', function() { globalThis.__load = 'load'; });\
+             </script>\
+             </body>",
+        );
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+        deliver(
+            &loader,
+            &mut document,
+            "missing.js",
+            Err(crate::ResourceError::Failed("missing".to_string())),
+        );
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        assert_eq!(read_global(&engine, "__after"), "ran");
+        assert_eq!(read_global(&engine, "__dcl"), "dcl");
+        assert_eq!(read_global(&engine, "__load"), "load");
+        assert!(engine.boot_script_errors.is_empty());
+    }
+
+    #[test]
+    fn external_script_throw_records_boot_error_and_boot_continues() {
+        let mut document = crate::html::parse_html(
+            "<body>\
+             <script src=\"boom.js\"></script>\
+             <script>globalThis.__after = 'ran';</script>\
+             <script>document.addEventListener('DOMContentLoaded', function() {\
+                globalThis.__dcl = 'dcl';\
+             });</script>\
+             </body>",
+        );
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+        deliver(
+            &loader,
+            &mut document,
+            "boom.js",
+            Ok(b"throw new Error('boom');".to_vec()),
+        );
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        assert_eq!(
+            engine.boot_script_errors.len(),
+            1,
+            "the throwing external script is recorded at the boot boundary"
+        );
+        assert_eq!(read_global(&engine, "__after"), "ran");
+        assert_eq!(read_global(&engine, "__dcl"), "dcl");
+    }
+
+    #[test]
+    fn external_script_leading_bom_is_stripped() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"globalThis.__bom = 'ran';");
+        let (engine, _loader) = attach_with_external(
+            "<body><script src=\"bom.js\"></script></body>",
+            "bom.js",
+            &bytes,
+        );
+
+        assert_eq!(read_global(&engine, "__bom"), "ran");
+    }
+
+    #[test]
+    fn external_script_detached_but_alive_still_executes() {
+        let mut document = crate::html::parse_html("<body><script src=\"external.js\"></script></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+        deliver(
+            &loader,
+            &mut document,
+            "external.js",
+            Ok(b"globalThis.__detached = 'ran';".to_vec()),
+        );
+        let script_id = find_script_with_src(&document, "external.js");
+        document.unlink_from_parent(script_id);
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        // The snapshot decides what runs; the live element decides what
+        // bytes. A detached-but-alive element still holds its bytes.
+        assert_eq!(read_global(&engine, "__detached"), "ran");
+    }
+
+    #[test]
+    fn parser_scripts_are_never_load_candidates() {
+        let (engine, loader) = attach_with_external(
+            "<body><script src=\"external.js\"></script></body>",
+            "external.js",
+            b"globalThis.__count = (globalThis.__count || 0) + 1;",
+        );
+
+        assert_eq!(loader.requests().len(), 1, "one discovery request");
+        for _ in 0..5 {
+            engine.pump();
+        }
+        assert_eq!(
+            loader.requests().len(),
+            1,
+            "the pump must not re-request parser scripts"
+        );
+        assert_eq!(read_global(&engine, "__count"), "1");
+    }
+
+    #[test]
+    fn parser_script_moved_by_a_boot_script_is_not_re_requested() {
+        let (engine, loader) = attach_with_external(
+            "<body>\
+             <script>document.appendChild(document._documentRootRaw(), document.getElementById('ext'));</script>\
+             <script id=\"ext\" src=\"external.js\"></script>\
+             </body>",
+            "external.js",
+            b"globalThis.__count = (globalThis.__count || 0) + 1;",
+        );
+
+        assert_eq!(loader.requests().len(), 1);
+        for _ in 0..3 {
+            engine.pump();
+        }
+        assert_eq!(
+            loader.requests().len(),
+            1,
+            "a moved parser script stays terminal"
+        );
+        assert_eq!(read_global(&engine, "__count"), "1");
+    }
+
+    #[test]
+    fn module_parser_script_is_never_fetched_by_the_pump() {
+        let (engine, loader) = attach_with_external(
+            "<body><script type=\"module\" src=\"module.js\"></script></body>",
+            "module.js",
+            b"globalThis.__module = 'ran';",
+        );
+
+        assert_eq!(loader.requests().len(), 1, "only the discovery request");
+        for _ in 0..5 {
+            engine.pump();
+        }
+        assert_eq!(loader.requests().len(), 1);
+        assert_eq!(read_global(&engine, "__module"), "undefined");
+    }
+
+    #[test]
+    fn dynamic_script_insert_is_requested_and_executed() {
+        let document = crate::html::parse_html("<body></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        engine
+            .execute_script(
+                "globalThis.__dynamic = 'not-run';\
+                 globalThis.__s = document.createElement('script');\
+                 globalThis.__s.setAttribute('src', 'dynamic.js');\
+                 document.appendChild(document._documentRootRaw(), globalThis.__s);",
+            )
+            .expect("insert dynamic script");
+        engine.pump();
+        assert_eq!(loader.script_urls(), vec!["dynamic.js".to_string()]);
+
+        deliver(
+            &loader,
+            &mut engine.document.borrow_mut(),
+            "dynamic.js",
+            Ok(b"globalThis.__dynamic = 'ran'; globalThis.__rs = document.readyState;".to_vec()),
+        );
+        engine.pump();
+        assert_eq!(read_global(&engine, "__dynamic"), "ran");
+        assert_eq!(
+            read_global(&engine, "__rs"),
+            "complete",
+            "dynamic scripts run post-load"
+        );
+
+        // Re-setting src and re-appending an executed script never starts a
+        // second load.
+        engine
+            .execute_script(
+                "globalThis.__s.setAttribute('src', 'dynamic.js');\
+                 document.appendChild(document._documentRootRaw(), globalThis.__s);",
+            )
+            .expect("re-arm the executed script");
+        engine.pump();
+        assert_eq!(
+            loader.script_urls().len(),
+            1,
+            "an executed script is terminal"
+        );
+    }
+
+    #[test]
+    fn detached_dynamic_script_executes_on_delivery() {
+        let document = crate::html::parse_html("<body></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        // A detached script with a src is a load candidate; it executes when
+        // its bytes arrive even though it was never inserted into the tree.
+        engine
+            .execute_script(
+                "globalThis.__detached = document.createElement('script');\
+                 globalThis.__detached.setAttribute('src', 'detached.js');",
+            )
+            .expect("create detached script");
+        engine.pump();
+        assert_eq!(loader.script_urls(), vec!["detached.js".to_string()]);
+
+        deliver(
+            &loader,
+            &mut engine.document.borrow_mut(),
+            "detached.js",
+            Ok(b"globalThis.__ran = 'yes';".to_vec()),
+        );
+        engine.pump();
+        assert_eq!(read_global(&engine, "__ran"), "yes");
+    }
+
+    #[test]
+    fn dynamic_scripts_execute_in_completion_order() {
+        let document = crate::html::parse_html("<body></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        engine
+            .execute_script(
+                "globalThis.__order = [];\
+                 var a = document.createElement('script');\
+                 a.setAttribute('src', 'a.js');\
+                 document.appendChild(document._documentRootRaw(), a);\
+                 var b = document.createElement('script');\
+                 b.setAttribute('src', 'b.js');\
+                 document.appendChild(document._documentRootRaw(), b);",
+            )
+            .expect("insert dynamic scripts");
+        engine.pump();
+        assert_eq!(loader.script_urls(), vec!["a.js".to_string(), "b.js".to_string()]);
+
+        deliver(
+            &loader,
+            &mut engine.document.borrow_mut(),
+            "b.js",
+            Ok(b"globalThis.__order.push('b');".to_vec()),
+        );
+        deliver(
+            &loader,
+            &mut engine.document.borrow_mut(),
+            "a.js",
+            Ok(b"globalThis.__order.push('a');".to_vec()),
+        );
+        engine.pump();
+        assert_eq!(read_global(&engine, "__order"), "b,a");
+    }
+
+    #[test]
+    fn dynamic_script_inserted_through_a_subtree_is_requested_once() {
+        let document = crate::html::parse_html("<body></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        engine
+            .execute_script(
+                "var d = document.createElement('div');\
+                 var s = document.createElement('script');\
+                 s.setAttribute('src', 'nested.js');\
+                 document.appendChild(d, s);\
+                 document.appendChild(document._documentRootRaw(), d);",
+            )
+            .expect("insert subtree");
+        engine.pump();
+        assert_eq!(loader.script_urls(), vec!["nested.js".to_string()]);
+    }
+
+    #[test]
+    fn dynamic_script_failure_is_terminal_and_is_not_retried() {
+        let document = crate::html::parse_html("<body></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        engine
+            .execute_script(
+                "globalThis.__s = document.createElement('script');\
+                 globalThis.__s.setAttribute('src', 'broken.js');\
+                 document.appendChild(document._documentRootRaw(), globalThis.__s);",
+            )
+            .expect("insert dynamic script");
+        engine.pump();
+        assert_eq!(loader.script_urls().len(), 1);
+
+        deliver(
+            &loader,
+            &mut engine.document.borrow_mut(),
+            "broken.js",
+            Err(crate::ResourceError::Failed("broken".to_string())),
+        );
+        engine.pump();
+        let script_id = find_script_with_src(&engine.document.borrow(), "broken.js");
+        assert_eq!(
+            engine.document.borrow().script_state(script_id),
+            Some(crate::dom::ScriptState::Started),
+            "a failed dynamic script is terminal"
+        );
+
+        // Re-setting src and moving the script must not start a new load.
+        engine
+            .execute_script(
+                "globalThis.__s.setAttribute('src', 'broken.js');\
+                 document.appendChild(document._documentRootRaw(), globalThis.__s);",
+            )
+            .expect("move script");
+        engine.pump();
+        assert_eq!(loader.script_urls().len(), 1, "no retry after failure");
+    }
+
+    #[test]
+    fn dynamic_script_without_a_loader_becomes_terminal() {
+        let document = crate::html::parse_html("<body></body>");
+        let engine = JsEngine::attach(document, None, None).expect("attach");
+
+        engine
+            .execute_script(
+                "var s = document.createElement('script');\
+                 s.setAttribute('src', 'x.js');\
+                 document.appendChild(document._documentRootRaw(), s);",
+            )
+            .expect("insert dynamic script");
+        engine.pump();
+        let script_id = find_script_with_src(&engine.document.borrow(), "x.js");
+        assert_eq!(
+            engine.document.borrow().script_state(script_id),
+            Some(crate::dom::ScriptState::Started)
+        );
+        engine.pump();
+        assert_eq!(
+            engine.document.borrow().script_state(script_id),
+            Some(crate::dom::ScriptState::Started),
+            "the unset-loader warning is terminal, not repeated"
+        );
+    }
+
+    #[test]
+    fn scripting_off_discovery_issues_no_script_requests() {
+        let mut document = crate::html::parse_html(
+            "<body>\
+             <link rel=\"stylesheet\" href=\"style.css\">\
+             <script src=\"script.js\"></script>\
+             <img src=\"image.png\">\
+             </body>",
+        );
+        document.set_scripting_enabled(false);
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+
+        let kinds: Vec<crate::ResourceKind> = loader
+            .requests()
+            .into_iter()
+            .map(|(_, kind, _)| kind)
+            .collect();
+        assert!(!kinds.contains(&crate::ResourceKind::Script));
+        assert!(kinds.contains(&crate::ResourceKind::Stylesheet));
+        assert!(kinds.contains(&crate::ResourceKind::Image));
+    }
+
+    #[test]
+    fn scripting_off_dynamic_insertion_issues_no_request() {
+        let mut document = crate::html::parse_html("<body></body>");
+        document.set_scripting_enabled(false);
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        engine
+            .execute_script(
+                "var s = document.createElement('script');\
+                 s.setAttribute('src', 'x.js');\
+                 document.appendChild(document._documentRootRaw(), s);",
+            )
+            .expect("insert dynamic script");
+        engine.pump();
+        assert!(loader.requests().is_empty());
+    }
+
+    #[test]
+    fn template_scripts_are_inert_and_never_fetched() {
+        let mut document = crate::html::parse_html(
+            "<body><template>\
+             <script>globalThis.__template = 'ran';</script>\
+             <script src=\"template.js\"></script>\
+             </template></body>",
+        );
+        let loader = Rc::new(RecordingLoader::default());
+        document.discover_resources(loader.as_ref());
+        assert!(
+            loader.script_urls().is_empty(),
+            "discovery skips template subtrees"
+        );
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        assert_eq!(read_global(&engine, "__template"), "undefined");
+        engine.pump();
+        assert!(loader.script_urls().is_empty());
+
+        // A src write on a template-resident script marks no candidate.
+        let template_script = find_script_with_src(&engine.document.borrow(), "template.js");
+        engine
+            .document
+            .borrow_mut()
+            .note_script_candidate(template_script);
+        engine.pump();
+        assert!(loader.script_urls().is_empty());
+    }
+
+    #[test]
+    fn script_state_entries_are_pruned_after_the_gc_sweep() {
+        let (engine, _loader) = attach_with_external(
+            "<body><script src=\"external.js\"></script></body>",
+            "external.js",
+            b"",
+        );
+        let script_id = find_script_with_src(&engine.document.borrow(), "external.js");
+        assert!(engine.document.borrow().script_state(script_id).is_some());
+
+        engine.document.borrow_mut().remove_node(script_id);
+        for _ in 0..60 {
+            engine.pump();
+        }
+        assert_eq!(
+            engine.document.borrow().script_state_count(),
+            0,
+            "the 60-tick sweep prunes states for freed nodes"
+        );
+    }
+
+    #[test]
+    fn dynamic_script_freed_before_completion_is_dropped() {
+        let document = crate::html::parse_html("<body></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let engine = JsEngine::try_new(document).expect("try_new");
+
+        let script_id = {
+            let mut doc = engine.document.borrow_mut();
+            let mut data = crate::dom::ElementData::new(crate::dom::LocalName::Standard(
+                string_cache::DefaultAtom::from("script"),
+            ));
+            data.attributes.push(("src".to_string(), "gone.js".to_string()));
+            let id = doc.add_detached_node(Node::Element(data));
+            let root_id = doc.root_id;
+            doc.append_child(root_id, id);
+            id
+        };
+        {
+            let mut doc = engine.document.borrow_mut();
+            assert!(doc.request_script_resource(script_id, loader.as_ref()));
+        }
+
+        engine.document.borrow_mut().remove_node(script_id);
+        let id = loader.requests()[0].2;
+        engine
+            .document
+            .borrow_mut()
+            .resource_ready(id, Ok(b"globalThis.__ghost = 'ran';".to_vec()));
+        engine.pump();
+
+        assert_eq!(read_global(&engine, "__ghost"), "undefined");
+        assert_eq!(engine.document.borrow().script_state(script_id), None);
+    }
+
+    #[test]
+    fn page_without_scripts_never_touches_the_script_queues() {
+        let document = crate::html::parse_html("<body><p>x</p></body>");
+        let loader = Rc::new(RecordingLoader::default());
+        let loader_dyn: Rc<dyn crate::ResourceLoader> = loader.clone();
+        let engine = JsEngine::attach(document, None, Some(loader_dyn)).expect("attach");
+
+        engine.pump();
+        assert!(loader.requests().is_empty());
+        assert_eq!(engine.document.borrow().script_state_count(), 0);
     }
 
     #[test]
@@ -3561,7 +4429,7 @@ mod tests {
              </body>",
         );
         doc.set_scripting_enabled(false);
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // Nothing executed: no globals, no listeners (so the DCL dispatch
         // was harmless), and the state transitions still ran to Complete.
@@ -3586,7 +4454,7 @@ mod tests {
              <script id=\"later\">globalThis.__removedStillRan = 'yes';</script>\
              </body>",
         );
-        let engine = JsEngine::attach(doc, None).expect("attach");
+        let engine = JsEngine::attach(doc, None, None).expect("attach");
 
         // Snapshot-then-execute: the boot collected both sources before any
         // ran, so removing the later script element mid-boot cannot desync

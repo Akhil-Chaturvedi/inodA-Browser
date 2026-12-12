@@ -1,0 +1,12 @@
+{
+    "url":  "hand-authored (no live source)",
+    "captured":  "2026-12-12",
+    "method":  "hand-authored",
+    "cohort":  "scripts",
+    "spec":  "https://html.spec.whatwg.org/multipage/scripting.html#scripting (dynamically inserted classic script execution)",
+    "index_sha256":  "868ba3ab9058408af96e5c9fc5b4f7c1776971d0e270926edab9a23a94c0731f",
+    "files":  [
+                  { "path": "dynamic-script.js", "sha256": "5566be18813a9e656c78592ec26af8e6206a315af3cb3c4016f8309e7c8be8e1" }
+              ],
+    "notes":  "Synthetic task-1.9b fixture: the inline script inserts a script[src] that mutates the DOM once the pump issues the request and the shell delivers the response."
+}

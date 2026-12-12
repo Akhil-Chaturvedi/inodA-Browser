@@ -48,13 +48,33 @@
 //! `Document::stored_resource_bytes()` reports the stored byte capacity.
 //! Rendering gates on the outstanding-stylesheet count reaching zero
 //! (`stylesheets_settled`); failed stylesheets count as settled (fail-open).
-//! Late image/script completions store silently. A completion whose element
-//! was freed mid-flight drops the bytes but still settles the counter.
+//! Late image completions store silently; script completions enter the
+//! dynamic script queue. A completion whose element was freed mid-flight
+//! drops the bytes but still settles the counter.
 //! Known scope limits: no byte caps (stylesheet caps are 2.26, script caps
 //! 1.16, image working-set 4.4), no URL deduplication or cache (6.3), no
 //! `data:` URLs (4.10), `srcset`-only images are not requested (4.9), and
 //! link `media`/`disabled` attributes are ignored — stylesheets load
 //! regardless until `@media` evaluation (2.9).
+//!
+//! **Script scheduling** (implementation-plan task 1.9b): the document owns
+//! the per-element script state machine (`Candidate` → `InFlight` → `Ready`
+//! → terminal `Started`) and the two FIFOs that make request order
+//! (insertion order) and execution order (completion order) deterministic.
+//! `Document::note_script_candidate` and
+//! `Document::note_script_candidates_in_subtree` are the public document
+//! APIs the insertion hooks use: `Document::append_child` calls the subtree
+//! form after a successful insertion, and the JS `setAttribute` native calls
+//! the single-node form after a successful `src` write. Both are gated on
+//! `runtime_attached`, which is set when a script runtime is constructed and
+//! only while scripting is enabled — so parser insertions (which happen
+//! before the runtime exists) never become load candidates, and a
+//! scripting-off document never requests one. `Document::request_script_resource`
+//! issues one targeted request through the existing `ResourceLoader`
+//! contract; `Document::resource_ready` routes script completions into the
+//! ready queue. The 60-tick garbage-collection sweep prunes state entries
+//! whose nodes no longer exist. Template subtrees are inert: their scripts
+//! are never marked, never requested, and never executed.
 
 use crate::ResourceError;
 use generational_arena::{Arena, Index};
@@ -128,6 +148,18 @@ pub enum ReadyState {
     Complete,
 }
 
+/// Execution state for one script element (plan task 1.9b).
+///
+/// `Candidate` needs a load, `InFlight` has an outstanding resource request,
+/// `Ready` has stored bytes awaiting execution, and `Started` is terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptState {
+    Candidate,
+    InFlight,
+    Ready,
+    Started,
+}
+
 /// A DOM document backed by a generational arena.
 ///
 /// **Design decision — monolithic struct:** `Document` holds DOM, CSS, layout, and GC
@@ -199,6 +231,18 @@ pub struct Document {
     /// additionally skips creating the runtime entirely; `<noscript>` parsed
     /// with the matching html5ever flag holds real elements that render.
     scripting_enabled: bool,
+    /// Per-element script execution state (plan task 1.9b). `Started` is
+    /// terminal; the two queues below make request and completion order
+    /// deterministic without an arena walk on every pump.
+    script_states: std::collections::HashMap<NodeId, ScriptState>,
+    /// Script elements awaiting a targeted resource request, in insertion order.
+    candidate_scripts: Vec<NodeId>,
+    /// Script elements whose bytes are ready, in completion order.
+    ready_dynamic_scripts: Vec<NodeId>,
+    /// True once a script runtime has been constructed for this document.
+    /// Parser insertions happen before this flag is set, so only
+    /// script-driven insertions become dynamic load candidates.
+    runtime_attached: bool,
 }
 
 /// Scheduler bookkeeping for one in-flight resource request.
@@ -821,6 +865,10 @@ impl Default for Document {
             device_pixel_ratio: 1.0,
             ready_state: ReadyState::Loading,
             scripting_enabled: true,
+            script_states: std::collections::HashMap::new(),
+            candidate_scripts: Vec::new(),
+            ready_dynamic_scripts: Vec::new(),
+            runtime_attached: false,
         }
     }
 }
@@ -890,6 +938,209 @@ impl Document {
     /// nothing, and the shell skips creating the runtime entirely.
     pub fn set_scripting_enabled(&mut self, enabled: bool) {
         self.scripting_enabled = enabled;
+    }
+
+    /// Marks this document as having a live script runtime (plan task 1.9b).
+    /// Scripting-off documents never enable dynamic candidacy.
+    pub(crate) fn mark_runtime_attached(&mut self) {
+        if self.scripting_enabled {
+            self.runtime_attached = true;
+        }
+    }
+
+    /// The current execution state of one script element.
+    pub fn script_state(&self, node_id: NodeId) -> Option<ScriptState> {
+        self.script_states.get(&node_id).copied()
+    }
+
+    /// Number of script elements with recorded execution state.
+    pub fn script_state_count(&self) -> usize {
+        self.script_states.len()
+    }
+
+    pub(crate) fn script_state_is(&self, node_id: NodeId, state: ScriptState) -> bool {
+        self.script_states.get(&node_id) == Some(&state)
+    }
+
+    pub(crate) fn take_script_candidates(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.candidate_scripts)
+    }
+
+    pub(crate) fn take_ready_dynamic_scripts(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.ready_dynamic_scripts)
+    }
+
+    pub(crate) fn mark_script_started(&mut self, node_id: NodeId) {
+        self.script_states.insert(node_id, ScriptState::Started);
+    }
+
+    pub(crate) fn forget_script(&mut self, node_id: NodeId) {
+        self.script_states.remove(&node_id);
+    }
+
+    /// True when the node is a script element inside a template subtree.
+    pub(crate) fn is_in_template_subtree(&self, node_id: NodeId) -> bool {
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            match self.nodes.get(id) {
+                Some(Node::Element(data)) => {
+                    if &*data.tag_name == "template" {
+                        return true;
+                    }
+                    current = data.parent;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True when the script's `type` is absent or a supported JavaScript MIME.
+    pub(crate) fn script_type_is_eligible(&self, node_id: NodeId) -> bool {
+        let Some(Node::Element(data)) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if &*data.tag_name != "script" {
+            return false;
+        }
+        match data.attributes.iter().find(|(key, _)| key == "type") {
+            None => true,
+            Some((_, mime)) => {
+                mime.eq_ignore_ascii_case("text/javascript")
+                    || mime.eq_ignore_ascii_case("application/javascript")
+            }
+        }
+    }
+
+    /// True when the script can be requested through the resource pipeline.
+    pub(crate) fn script_source_is_eligible(&self, node_id: NodeId) -> bool {
+        if !self.scripting_enabled || !self.script_type_is_eligible(node_id) {
+            return false;
+        }
+        let Some(Node::Element(data)) = self.nodes.get(node_id) else {
+            return false;
+        };
+        let Some((_, src)) = data.attributes.iter().find(|(key, _)| key == "src") else {
+            return false;
+        };
+        if src.is_empty() || src.starts_with("data:") || data.resource.is_some() {
+            return false;
+        }
+        !self.is_in_template_subtree(node_id)
+    }
+
+    /// Marks every non-template script as terminal after the boot pass.
+    pub(crate) fn mark_boot_scripts_started(&mut self) {
+        let script_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(node_id, node)| match node {
+                Node::Element(data) if &*data.tag_name == "script" => Some(node_id),
+                _ => None,
+            })
+            .filter(|node_id| !self.is_in_template_subtree(*node_id))
+            .collect();
+        for node_id in script_ids {
+            self.script_states.insert(node_id, ScriptState::Started);
+        }
+    }
+
+    /// Marks one script element as a dynamic load candidate.
+    ///
+    /// The candidate is ignored when scripting is disabled, when the element
+    /// is not a `script[src]`, when the URL is empty or a `data:` URL, when
+    /// bytes are already stored, when the element is inside a template, or
+    /// when the element already has any recorded state.
+    pub fn note_script_candidate(&mut self, node_id: NodeId) {
+        if !self.scripting_enabled || self.script_states.contains_key(&node_id) {
+            return;
+        }
+        let Some(Node::Element(data)) = self.nodes.get(node_id) else {
+            return;
+        };
+        if &*data.tag_name != "script" {
+            return;
+        }
+        let Some((_, src)) = data.attributes.iter().find(|(key, _)| key == "src") else {
+            return;
+        };
+        if src.is_empty() || src.starts_with("data:") || data.resource.is_some() {
+            return;
+        }
+        if self.is_in_template_subtree(node_id) {
+            return;
+        }
+        self.script_states.insert(node_id, ScriptState::Candidate);
+        self.candidate_scripts.push(node_id);
+    }
+
+    /// Marks every eligible `script[src]` in a subtree as a dynamic load
+    /// candidate. Template subtrees remain inert.
+    pub fn note_script_candidates_in_subtree(&mut self, node_id: NodeId) {
+        if !self.scripting_enabled || self.is_in_template_subtree(node_id) {
+            return;
+        }
+        let mut candidates = Vec::new();
+        let mut pending = vec![node_id];
+        let mut index = 0;
+        while index < pending.len() {
+            let current = pending[index];
+            index += 1;
+            let Some(Node::Element(data)) = self.nodes.get(current) else {
+                continue;
+            };
+            if &*data.tag_name == "template" {
+                continue;
+            }
+            if &*data.tag_name == "script" {
+                candidates.push(current);
+            }
+            let mut child = data.first_child;
+            while let Some(child_id) = child {
+                pending.push(child_id);
+                child = self.next_sibling_of(child_id);
+            }
+        }
+        for candidate in candidates {
+            self.note_script_candidate(candidate);
+        }
+    }
+
+    /// Issues one targeted script request through the host resource contract.
+    ///
+    /// Returns true only when a request was issued. The element must already
+    /// be a `Candidate`; eligibility is re-checked before the request.
+    pub fn request_script_resource(
+        &mut self,
+        node_id: NodeId,
+        loader: &dyn crate::ResourceLoader,
+    ) -> bool {
+        if !self.script_state_is(node_id, ScriptState::Candidate)
+            || !self.script_source_is_eligible(node_id)
+        {
+            return false;
+        }
+        let url = {
+            let Some(Node::Element(data)) = self.nodes.get(node_id) else {
+                return false;
+            };
+            let Some((_, src)) = data.attributes.iter().find(|(key, _)| key == "src") else {
+                return false;
+            };
+            src.clone()
+        };
+        let id = crate::ResourceId::new(self.next_resource_id);
+        self.next_resource_id += 1;
+        self.resources.insert(
+            id,
+            ResourceRequest {
+                element: node_id,
+                kind: crate::ResourceKind::Script,
+            },
+        );
+        self.script_states.insert(node_id, ScriptState::InFlight);
+        loader.request(&url, crate::ResourceKind::Script, id);
+        true
     }
 
     /// Inserts a node into the arena without marking the document dirty and
@@ -1095,6 +1346,9 @@ impl Document {
             let Some((kind, url)) = discover_candidate(element) else {
                 continue;
             };
+            if kind == crate::ResourceKind::Script && !self.scripting_enabled {
+                continue;
+            }
 
             let id = crate::ResourceId::new(self.next_resource_id);
             self.next_resource_id += 1;
@@ -1131,8 +1385,21 @@ impl Document {
         if request.kind == crate::ResourceKind::Stylesheet {
             self.pending_stylesheets = self.pending_stylesheets.saturating_sub(1);
         }
-        if let Some(Node::Element(data)) = self.nodes.get_mut(request.element) {
+        let element_live = if let Some(Node::Element(data)) = self.nodes.get_mut(request.element) {
             data.resource = Some(result);
+            true
+        } else {
+            false
+        };
+        if request.kind == crate::ResourceKind::Script {
+            if element_live {
+                if self.script_states.get(&request.element) != Some(&ScriptState::Started) {
+                    self.script_states.insert(request.element, ScriptState::Ready);
+                    self.ready_dynamic_scripts.push(request.element);
+                }
+            } else {
+                self.script_states.remove(&request.element);
+            }
         }
     }
 
@@ -1288,6 +1555,20 @@ impl Document {
                 self.wipe_node_recursive(root);
             }
         }
+
+        let stale_scripts: Vec<NodeId> = self
+            .script_states
+            .keys()
+            .filter(|node_id| !self.nodes.contains(**node_id))
+            .copied()
+            .collect();
+        for node_id in stale_scripts {
+            self.script_states.remove(&node_id);
+        }
+        let nodes = &self.nodes;
+        self.candidate_scripts.retain(|node_id| nodes.contains(*node_id));
+        self.ready_dynamic_scripts
+            .retain(|node_id| nodes.contains(*node_id));
     }
 
     /// Rebuilds the internal stylesheet by collecting all currently attached `<style>` tags.
@@ -1406,6 +1687,9 @@ impl Document {
         self.set_prev_sibling(child_id, old_last_child);
         self.set_next_sibling(child_id, None);
         self.set_parent(child_id, Some(parent_id));
+        if self.runtime_attached {
+            self.note_script_candidates_in_subtree(child_id);
+        }
     }
 
     /// Removes a child node from its parent. The node is unlinked from the tree
@@ -1932,7 +2216,11 @@ fn discover_candidate(element: &ElementData) -> Option<(crate::ResourceKind, Str
     } else {
         return None;
     };
-    if url.is_empty() || url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+    if url.is_empty()
+        || url
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
         return None;
     }
     Some((kind, url.to_string()))

@@ -58,8 +58,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,836,224 | 6.520 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,509,192 | 4.301 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,850,560 | 6.533 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,571,106 | 4.359 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
@@ -104,6 +104,12 @@ runtime's link-in cost, which the product requires permanently (Tier 2 ships
 JS) — on the OS shell target the code is present regardless, and the 1.9a
 win is that script-less pages and `--no-script` skip the runtime
 *allocation* (RAM), not the code size.
+Task 1.9b (the script execution path: the document-side script state machine
+and its two FIFOs, the merged inline/external boot pass, the dynamic-script
+request and execution drains in `pump()`, the shell's discover -> deliver ->
+attach order flip with the shared `Rc<FileResourceLoader>`, and the per-frame
+resource delivery) added 14,336 exe (0.21%) and 61,914 rlib (1.37%) bytes over
+the task-1.9a rows.
 The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in

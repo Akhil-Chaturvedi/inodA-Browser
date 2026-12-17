@@ -37,6 +37,19 @@
 //! permission (default true) is set pre-attach by the host; with scripting
 //! off, `noscript` parses as real elements and is not inert.
 //!
+//! **Text-input state** (implementation-plan task 1.10): `input_values` holds
+//! one live value only for a text input that received an edit. The value is
+//! seeded from the `value` attribute, while that attribute remains the
+//! default and is never rewritten by typing. A `dirty` flag replaces a
+//! second value snapshot, and `pending_input_change` identifies the one
+//! input eligible for a `change` commit. Value-only edits do not mark the
+//! document dirty because controls do not render their values until task
+//! 5.1. The interim per-field ceiling is 4 KiB; task 1.16 replaces it with
+//! the budgeted cap. Removing an input clears its pending change; the
+//! 60-tick garbage-collection sweep prunes live-value entries whose nodes no
+//! longer exist. The `js::tests` keyboard cases cover seeding, deletion,
+//! cleanup, dirty-flag separation, and the interim cap.
+//!
 //! **Resource scheduling** (implementation-plan task 1.26): after parsing,
 //! `Document::discover_resources(&mut doc, loader)` walks the arena once and
 //! hands each discovered subresource (`link[rel=stylesheet]` href,
@@ -120,6 +133,12 @@ pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 16384; // 16 KB per attribute
 /// the HTML parser boundary, not in the arena allocator.
 pub const MAX_NODES: usize = 65536;
 
+/// Interim per-field live-value ceiling for the task-1.10 typing model.
+///
+/// This is a RAM guard, not a product rule. Task 1.16 replaces it with the
+/// budgeted input cap.
+pub const MAX_INPUT_VALUE_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, Copy)]
 pub struct TextMeasureContext {
     pub node_id: NodeId,
@@ -158,6 +177,21 @@ pub enum ScriptState {
     InFlight,
     Ready,
     Started,
+}
+
+/// Live value state for one edited text input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputValue {
+    pub value: String,
+    pub dirty: bool,
+}
+
+/// Result of applying one key to a live input value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEdit {
+    Unchanged,
+    Input(NodeId),
+    CapacityExceeded(NodeId),
 }
 
 /// A DOM document backed by a generational arena.
@@ -243,6 +277,11 @@ pub struct Document {
     /// Parser insertions happen before this flag is set, so only
     /// script-driven insertions become dynamic load candidates.
     runtime_attached: bool,
+    /// Live values for text inputs edited through the task-1.10 keyboard
+    /// path. Only edited fields receive an entry.
+    input_values: std::collections::HashMap<NodeId, InputValue>,
+    /// The last edited input whose value still needs a `change` commit.
+    pending_input_change: Option<NodeId>,
 }
 
 /// Scheduler bookkeeping for one in-flight resource request.
@@ -869,6 +908,8 @@ impl Default for Document {
             candidate_scripts: Vec::new(),
             ready_dynamic_scripts: Vec::new(),
             runtime_attached: false,
+            input_values: std::collections::HashMap::new(),
+            pending_input_change: None,
         }
     }
 }
@@ -1458,6 +1499,9 @@ impl Document {
             }
 
             if let Some(node) = self.nodes.remove(current_id) {
+                if self.pending_input_change == Some(current_id) {
+                    self.pending_input_change = None;
+                }
                 // Clean up the corresponding Taffy node to prevent unbounded leak
                 let taffy_id = match &node {
                     Node::Element(d) => d.taffy_node,
@@ -1564,6 +1608,21 @@ impl Document {
             .collect();
         for node_id in stale_scripts {
             self.script_states.remove(&node_id);
+        }
+        let stale_inputs: Vec<NodeId> = self
+            .input_values
+            .keys()
+            .filter(|node_id| !self.nodes.contains(**node_id))
+            .copied()
+            .collect();
+        for node_id in stale_inputs {
+            self.input_values.remove(&node_id);
+        }
+        if self
+            .pending_input_change
+            .is_some_and(|node_id| !self.nodes.contains(node_id))
+        {
+            self.pending_input_change = None;
         }
         let nodes = &self.nodes;
         self.candidate_scripts.retain(|node_id| nodes.contains(*node_id));
@@ -1705,6 +1764,11 @@ impl Document {
         if let Some(active) = self.active_element {
             if self.is_in_subtree(active, child_id) {
                 self.active_element = None;
+            }
+        }
+        if let Some(pending) = self.pending_input_change {
+            if self.is_in_subtree(pending, child_id) {
+                self.pending_input_change = None;
             }
         }
 
@@ -1942,11 +2006,179 @@ impl Document {
     // Focus model (implementation-plan task 1.6)
     // -----------------------------------------------------------------------
 
+    /// The live value for one edited input, if it has received an edit.
+    pub fn input_value(&self, node_id: NodeId) -> Option<&InputValue> {
+        self.input_values.get(&node_id)
+    }
+
+    /// The number of inputs with live-value state.
+    pub fn input_value_count(&self) -> usize {
+        self.input_values.len()
+    }
+
+    /// The input currently awaiting a `change` commit, if any.
+    pub fn pending_input_change(&self) -> Option<NodeId> {
+        self.pending_input_change
+    }
+
+    /// The pending input when it has an uncommitted edit.
+    pub fn pending_input_change_for_commit(&self) -> Option<NodeId> {
+        let node_id = self.pending_input_change?;
+        match self.input_values.get(&node_id) {
+            Some(value) if value.dirty => Some(node_id),
+            _ => None,
+        }
+    }
+
+    /// Marks one committed input clean and clears its pending-change pointer.
+    pub fn complete_input_change(&mut self, node_id: NodeId) {
+        if self.pending_input_change == Some(node_id) {
+            self.pending_input_change = None;
+        }
+        if let Some(value) = self.input_values.get_mut(&node_id) {
+            value.dirty = false;
+        }
+    }
+
+    /// Applies one key to a live text-input value.
+    ///
+    /// The value write and the resulting `input` event decision are one
+    /// operation so a later committed-text path can reuse the same model.
+    /// Value-only edits never mark the document dirty because controls do
+    /// not render their values until task 5.1.
+    pub fn edit_input_value(&mut self, node_id: NodeId, key: &crate::events::KeyData) -> InputEdit {
+        if !self.is_attached_to_root(node_id) || !self.text_input_accepts_edits(node_id) {
+            return InputEdit::Unchanged;
+        }
+
+        if key.key == "Backspace" {
+            self.seed_input_value(node_id);
+            let changed = self
+                .input_values
+                .get_mut(&node_id)
+                .expect("seeded input value")
+                .value
+                .pop()
+                .is_some();
+            if !changed {
+                return InputEdit::Unchanged;
+            }
+            let value = self
+                .input_values
+                .get_mut(&node_id)
+                .expect("seeded input value");
+            value.dirty = true;
+            self.pending_input_change = Some(node_id);
+            return InputEdit::Input(node_id);
+        }
+
+        let mut chars = key.key.chars();
+        let Some(character) = chars.next() else {
+            return InputEdit::Unchanged;
+        };
+        if chars.next().is_some() {
+            return InputEdit::Unchanged;
+        }
+        self.append_input_character(node_id, character)
+    }
+
+    /// Appends a committed text chunk and returns its `input` event action.
+    ///
+    /// This is the reusable write unit for a later host-IME path. It owns
+    /// seeding, capping, dirty state, and pending-change selection; the
+    /// caller emits the returned bubbling `input` event.
+    pub fn append_input_text(&mut self, node_id: NodeId, text: &str) -> InputEdit {
+        self.append_input_text_inner(node_id, text)
+    }
+
+    fn append_input_character(&mut self, node_id: NodeId, character: char) -> InputEdit {
+        let mut buffer = [0_u8; 4];
+        let encoded = character.encode_utf8(&mut buffer);
+        self.append_input_text_inner(node_id, encoded)
+    }
+
+    fn append_input_text_inner(&mut self, node_id: NodeId, text: &str) -> InputEdit {
+        if text.is_empty()
+            || !self.is_attached_to_root(node_id)
+            || !self.text_input_accepts_edits(node_id)
+        {
+            return InputEdit::Unchanged;
+        }
+        self.seed_input_value(node_id);
+        let value = self
+            .input_values
+            .get_mut(&node_id)
+            .expect("seeded input value");
+        if value.value.len().saturating_add(text.len()) > MAX_INPUT_VALUE_BYTES {
+            return InputEdit::CapacityExceeded(node_id);
+        }
+        value.value.push_str(text);
+        value.dirty = true;
+        self.pending_input_change = Some(node_id);
+        InputEdit::Input(node_id)
+    }
+
+    fn seed_input_value(&mut self, node_id: NodeId) {
+        if self.input_values.contains_key(&node_id) {
+            return;
+        }
+        let value = match self.nodes.get(node_id) {
+            Some(Node::Element(data)) => data
+                .attributes
+                .iter()
+                .find(|(key, _)| key == "value")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let value = if value.len() > MAX_INPUT_VALUE_BYTES {
+            let mut cap = MAX_INPUT_VALUE_BYTES;
+            while !value.is_char_boundary(cap) {
+                cap -= 1;
+            }
+            let mut capped = String::with_capacity(cap);
+            capped.push_str(&value[..cap]);
+            capped.shrink_to_fit();
+            capped
+        } else {
+            value
+        };
+        self.input_values.insert(
+            node_id,
+            InputValue {
+                value,
+                dirty: false,
+            },
+        );
+    }
+
+    fn text_input_accepts_edits(&self, node_id: NodeId) -> bool {
+        let Some(Node::Element(data)) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if &*data.tag_name != "input" {
+            return false;
+        }
+        if data
+            .attributes
+            .iter()
+            .any(|(key, _)| key == "disabled" || key == "readonly")
+        {
+            return false;
+        }
+        let Some((_, input_type)) = data.attributes.iter().find(|(key, _)| key == "type") else {
+            return true;
+        };
+        ["text", "password", "search", "tel", "email", "url"]
+            .iter()
+            .any(|candidate| input_type.eq_ignore_ascii_case(candidate))
+    }
+
     /// The keyboard [`Event`] constructor helper with the engine-side target
     /// rule (plan task 1.4/1.6): the target is `active_element` when something
-    /// is focused, else the arena root. `InputHal::key` calls this; the
-    /// `JsEngine` keyboard dispatch entry arrives with task 1.10, so nothing
-    /// consumes the event yet beyond engine state.
+    /// is focused, else the arena root. `InputHal::key` uses this on the
+    /// no-runtime path; `JsEngine::dispatch_keyboard` uses it for keydown and
+    /// re-resolves the keyup target after default actions.
     pub fn keyboard_event(
         &self,
         key: crate::events::KeyData,

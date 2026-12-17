@@ -22,14 +22,15 @@
 //! `NavigationCallback` and task 1.28 consolidates it into `HostHal`.
 //!
 //! `InputHal` (task 1.6) is the versioned host input contract, implemented by
-//! `Document` in the same pattern as `HostHal`. Until a script runtime
-//! attaches to the pipeline (task 1.9), the input entries produce engine-side
-//! state only (focus, traversal, scroll offset); JS listener invocation
-//! happens exclusively through `JsEngine` dispatch entries, so it simply does
-//! not occur from this path (documented two-tier dispatch reality, not
-//! simulated). The entry-point shape (key/pointer/focus/scroll) is kept
-//! compatible with the T9 keypad vocabulary the OS shell will map later (see
-//! `.brain/re/` SYNTHESIS 3.1 and the 1.29 spatial-navigation design).
+//! `Document` in the same pattern as `HostHal`. Since task 1.10, hosts with a
+//! script runtime route keys through `JsEngine::dispatch_keyboard`, which
+//! merges the engine and JavaScript tiers: keydown/keyup reach listeners,
+//! text-input defaults run unless keydown is prevented, and the host gates
+//! its scroll default on the keydown result. Hosts without a runtime keep
+//! the `InputHal::key` path unchanged: Tab moves focus and other key events
+//! remain engine-state-only. The entry-point shape (key/pointer/focus/scroll)
+//! stays compatible with the T9 keypad vocabulary the OS shell will map later
+//! (see `.brain/re/` SYNTHESIS 3.1 and the 1.29 spatial-navigation design).
 //! Since task 1.7, `scroll(delta)` moves the document scroll offset (a view
 //! transform: no dirty, no JS events) and `pointer` receives view
 //! coordinates and translates them internally before `hit_test`.
@@ -96,21 +97,21 @@ pub const INPUT_HAL_API_VERSION: u32 = 1;
 
 /// Versioned host input contract (plan task 1.6), implemented by `Document`.
 ///
-/// Two-tier dispatch reality (pinned): these entries produce `Event` state and
-/// engine-side side effects (focus, traversal) with no JS invocation; JS
-/// listener invocation happens only through `JsEngine` entries (click today;
-/// keyboard at 1.10). Tasks 1.9/1.10 merge the tiers when a runtime attaches
-/// to the pipeline. `Document` deliberately holds no `JsEngine` reference.
+/// This trait remains the no-runtime path: entries produce `Event` state and
+/// engine-side side effects (focus, traversal) with no JS invocation. Since
+/// task 1.10, a host with a runtime calls `JsEngine::dispatch_keyboard` for
+/// keys instead of `InputHal::key`; `Document` deliberately holds no
+/// `JsEngine` reference.
 pub trait InputHal {
     fn api_version(&self) -> u32 {
         INPUT_HAL_API_VERSION
     }
 
-    /// Delivers one key press. Tab moves focus (Shift-Tab backward) among the
-    /// focusable set; other keys build the engine-side keyboard event
-    /// (`Document::keyboard_event`, target = `active_element` else the arena
-    /// root) whose JS dispatch is task 1.10 and whose default actions are
-    /// 1.19 -- they update engine state only and mark nothing dirty.
+    /// Delivers one key press on the no-runtime path. Tab moves focus
+    /// (Shift-Tab backward) among the focusable set; other keys build the
+    /// engine-side keyboard event (`Document::keyboard_event`, target =
+    /// `active_element` else the arena root) and mark nothing dirty.
+    /// Runtime hosts use `JsEngine::dispatch_keyboard` for the merged path.
     fn key(&mut self, key: crate::events::KeyData, modifiers: crate::events::Modifiers);
 
     /// Delivers one pointer click in **view coordinates** (logical pixels):
@@ -149,8 +150,8 @@ impl InputHal for crate::dom::Document {
             self.traverse_focus(!modifiers.shift);
             return;
         }
-        // Other keys: build the engine-side event state; consumption arrives
-        // with 1.10 (JS dispatch) and 1.19 (default actions).
+        // Other keys build engine-side event state on the no-runtime path.
+        // Runtime hosts use JsEngine::dispatch_keyboard for JS dispatch.
         let _ = self.keyboard_event(key, modifiers);
     }
 
@@ -448,8 +449,8 @@ mod tests {
         assert_eq!(document.active_element, Some(link), "Shift-Tab goes backward");
         assert!(document.dirty);
 
-        // Other keys update engine state only (the keyboard event is built,
-        // nothing consumes it yet) and mark nothing dirty.
+        // Other keys build engine-side event state on the no-runtime path
+        // and mark nothing dirty.
         document.dirty = false;
         InputHal::key(
             &mut document,

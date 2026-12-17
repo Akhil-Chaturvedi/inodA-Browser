@@ -1,20 +1,20 @@
-//! Engine-side event state (implementation-plan task 1.4).
+//! Engine-side event state (implementation-plan tasks 1.4 and 1.10).
 //!
-//! `Event` is the value the engine owns for one dispatch: the producer
-//! (pointer hit-test today, `InputHal` keyboard entry from task 1.6) builds
-//! it, the JS dispatcher consumes it, and the flags the JS-side walk sets
-//! (`default_prevented`, `propagation_stopped`) are read back into it.
+//! `Event` is the value the engine owns for one dispatch. A producer builds
+//! it, the JS dispatcher consumes it, and `JsEngine::DispatchResult` carries
+//! the flags set by the JS-side walk (`default_prevented` and
+//! `propagation_stopped`) back to Rust.
 //!
-//! **Dispatch split (pinned by the plan):** the engine owns the event state
-//! and (from task 1.5) the propagation path; the phase loop runs in the JS
-//! polyfill over the engine-provided path. Until a script runtime attaches
-//! to the pipeline (task 1.9), listener invocation only happens through
-//! explicit `JsEngine` dispatch entries; the `Document`-level input methods
-//! never construct a `JsEngine`.
+//! **Dispatch split:** the engine owns the event state and propagation path;
+//! the phase loop runs in the JS polyfill over the engine-provided path.
+//! Listener invocation happens only through explicit `JsEngine` dispatch
+//! entries; the `Document`-level input methods never construct a
+//! `JsEngine`.
 //!
 //! The keyboard constructor helper resolves its target at the call site:
 //! `InputHal::key` (task 1.6) passes `active_element`, falling back to the
-//! arena root; the `JsEngine` keyboard dispatch entry arrives with 1.10.
+//! arena root. Since task 1.10, `JsEngine::dispatch_keyboard` uses the same
+//! rule for keydown and re-resolves the keyup target after default actions.
 
 use crate::dom::NodeId;
 
@@ -42,10 +42,10 @@ pub struct Modifiers {
 /// One dispatchable DOM event.
 ///
 /// The task text names the type field `type`; Rust reserves that keyword,
-/// so it is stored as `event_type`. `default_prevented` and
-/// `propagation_stopped` start false and are only ever set by the JS-side
-/// dispatcher (`preventDefault()` / `stopPropagation()`), which the engine
-/// reads back after the walk.
+/// so it is stored as `event_type`. The JS-side dispatcher reports
+/// `preventDefault()` and `stopPropagation()` through
+/// `JsEngine::DispatchResult`; these value fields remain false for the
+/// engine-produced event value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
     pub event_type: String,
@@ -73,8 +73,8 @@ impl Event {
     ///
     /// The caller resolves the target: `InputHal::key` (task 1.6) passes
     /// `active_element`, falling back to the arena root when nothing is
-    /// focused. The `JsEngine` keyboard dispatch entry arrives with 1.10;
-    /// until then no keyboard event reaches JS from the pipeline.
+    /// focused. `JsEngine::dispatch_keyboard` uses the same rule for keydown
+    /// and re-resolves the keyup target after default actions.
     pub fn keyboard(key: KeyData, modifiers: Modifiers, target: NodeId) -> Self {
         Event {
             event_type: "keydown".to_string(),

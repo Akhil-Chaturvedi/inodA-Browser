@@ -29,12 +29,24 @@
 //! flag so `<noscript>` content parses and renders as elements. The runtime
 //! integration: `pump()` runs each frame so `setTimeout` works; left-clicks
 //! dispatch JS `click` events alongside the `InputHal::pointer` focus path
-//! (click tier-merge; keyboard stays engine-state-only, 1.10); the shell's
+//! (click tier-merge); the shell's
 //! `NavigationHal` implementation only enqueues (`location.reload`/`assign`/
 //! href-set), and the window loop drains the queue between frames, with
 //! reload re-rendering at scroll 0 (a fresh document; restoration is 5.28).
 //! A boot-time navigation is drained by the loop before the first meaningful
 //! frame (one extra rebuild — acceptable).
+//!
+//! Task 1.10 merges the keyboard tiers. Runtime-attached pages call
+//! `JsEngine::dispatch_keyboard`, which dispatches keydown/keyup and runs
+//! the minimal text-input defaults; script-less pages keep `InputHal::key`.
+//! The extracted `handle_key` helper owns both branches and the shell-owned
+//! scroll default, so `preventDefault()` on keydown blocks that scroll while
+//! an unhandled key scrolls exactly as before. A throwing key listener is
+//! logged with the shell convention and treated as not prevented, so the
+//! default action still runs. The extracted `handle_pointer` helper commits
+//! a pending input `change` after an actual focus change and before
+//! dispatching the click event. Values are not rendered yet; the runtime keyboard tests
+//! observe them through the event counters.
 //!
 //! Task 1.9b wires external and dynamic scripts into the same pipeline. The
 //! load order is parse -> set URL -> discover -> deliver (settle) -> attach
@@ -76,8 +88,8 @@
 //! (1.9), scrolling changes state and repaints but fires no JS scroll
 //! events — documented, not simulated (the same two-tier reality as 1.6).
 //!
-//! Task 1.6 wires the first live input path: keyboard events route through
-//! `InputHal::key` with a shell-side key-mapping table (minifb `Key` -> spec
+//! Task 1.6 wires the first live input path: keyboard events use a
+//! shell-side key-mapping table (minifb `Key` -> spec
 //! `key`/`code`/`keyCode`, edge-detected via `KeyRepeat::No`; the OS shell
 //! owns the T9 vocabulary later) and event-time modifier composition from
 //! polled keys; left-click press edges route through `InputHal::pointer`
@@ -237,11 +249,9 @@ fn wheel_scroll_delta(wheel_y: f32) -> f32 {
 /// Shell-computed scroll delta for the scroll keys (plan task 1.7):
 /// PageDown/PageUp page-scroll by the viewport height, Down/Up line-scroll by
 /// the pinned step. These are browser-standard keys that were previously
-/// inert. Other keys produce no scroll delta. The keys still go through
-/// `InputHal::key` as before (the engine-side keyboard event stays inert;
-/// two-tier dispatch); no focused-widget consumption exists until forms (5.x)
-/// make inputs editable, so there is no focus/scroll conflict to resolve in
-/// v1.
+/// inert. Other keys produce no scroll delta. The scroll default is applied
+/// by `handle_key` only when the runtime keydown was not default-prevented;
+/// the no-runtime path scrolls unconditionally as before.
 fn key_scroll_delta(key: Key, viewport_height: f32) -> Option<f32> {
     match key {
         Key::PageDown => Some(viewport_height),
@@ -309,7 +319,7 @@ const MAPPED_KEYS: &[Key] = &[
 ];
 
 /// Shell-side keyboard mapping (task 1.6): a minifb `Key` becomes the spec
-/// `key`/`code`/`keyCode` triple routed through `InputHal::key` (e.g. Enter
+/// `key`/`code`/`keyCode` triple routed through `handle_key` (e.g. Enter
 /// -> "Enter"/"Enter"/13). This is the desktop-test mapping only; the T9
 /// keypad vocabulary is the OS shell's job later (the field-tested reference
 /// is the .brain/re/ SYNTHESIS 3.1 and POSSIBLE_ADAPTATIONS 4 sections, which
@@ -364,6 +374,77 @@ fn compose_modifiers(ctrl: bool, alt: bool, shift: bool, meta: bool) -> Modifier
         alt,
         shift,
         meta,
+    }
+}
+
+/// Runs the complete keyboard path for one mapped key.
+///
+/// With a runtime, the engine dispatches keydown, applies its default
+/// actions, and dispatches keyup. A prevented keydown suppresses the
+/// shell-owned scroll default action. Dispatch errors are logged and treated
+/// as not prevented so the default action still runs. Without a runtime, the
+/// original `InputHal::key` path is unchanged.
+fn handle_key(
+    document: &Rc<RefCell<inoda_core::dom::Document>>,
+    engine: Option<&inoda_core::js::JsEngine>,
+    key_data: KeyData,
+    modifiers: Modifiers,
+    scroll_delta: Option<f32>,
+) -> bool {
+    let prevented = match engine {
+        Some(engine) => match engine.dispatch_keyboard(key_data, modifiers) {
+            Ok(result) => result.default_prevented,
+            Err(error) => {
+                eprintln!("inoda-desktop: {error}");
+                false
+            }
+        },
+        None => {
+            let mut doc = document.borrow_mut();
+            InputHal::key(&mut *doc, key_data, modifiers);
+            false
+        }
+    };
+    if !prevented {
+        if let Some(delta) = scroll_delta {
+            let mut doc = document.borrow_mut();
+            InputHal::scroll(&mut *doc, delta);
+        }
+    }
+    prevented
+}
+
+/// Runs the complete pointer path for one left-click press edge.
+///
+/// The focus move happens first. With a runtime, a pending input change is
+/// committed after an actual focus change and before the click event reaches
+/// the page. Clicking the already-focused input does not commit it. The
+/// original hit target is captured before the change listener can mutate the
+/// DOM, so the click cannot be retargeted.
+fn handle_pointer(
+    document: &Rc<RefCell<inoda_core::dom::Document>>,
+    engine: Option<&inoda_core::js::JsEngine>,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+) {
+    let focused_before = document.borrow().active_element;
+    {
+        let mut doc = document.borrow_mut();
+        InputHal::pointer(&mut *doc, x, y, modifiers);
+    }
+    let focused_after = document.borrow().active_element;
+    let click_target = {
+        let doc = document.borrow();
+        doc.hit_test(x, y + doc.scroll_y())
+    };
+    if let Some(engine) = engine {
+        if focused_before != focused_after {
+            let _ = engine.flush_input_change();
+        }
+        if let Some(target) = click_target {
+            let _ = engine.dispatch_event(inoda_core::events::Event::new("click", target));
+        }
     }
 }
 
@@ -1407,15 +1488,14 @@ fn run_window(mut screen: Screen) {
                 for mapped in MAPPED_KEYS {
                     if window.is_key_pressed(*mapped, KeyRepeat::No) {
                         if let Some(key_data) = map_key(*mapped, modifiers.shift) {
-                            let mut doc = state.document.borrow_mut();
-                            InputHal::key(&mut *doc, key_data, modifiers);
-                        }
-                        // Scroll keys always scroll (task 1.7); the
-                        // engine-side keyboard event above stays inert
-                        // (two-tier dispatch).
-                        if let Some(delta) = key_scroll_delta(*mapped, viewport.height as f32) {
-                            let mut doc = state.document.borrow_mut();
-                            InputHal::scroll(&mut *doc, delta);
+                            let scroll_delta = key_scroll_delta(*mapped, viewport.height as f32);
+                            handle_key(
+                                &state.document,
+                                state.engine.as_ref(),
+                                key_data,
+                                modifiers,
+                                scroll_delta,
+                            );
                         }
                     }
                 }
@@ -1434,20 +1514,7 @@ fn run_window(mut screen: Screen) {
                     {
                         let x = window_x / SCALE as f32;
                         let y = window_y / SCALE as f32;
-                        {
-                            let mut doc = state.document.borrow_mut();
-                            InputHal::pointer(&mut *doc, x, y, modifiers);
-                        }
-                        // Click tier-merge (task 1.9a): the pointer entry
-                        // keeps its focus behavior; a click additionally
-                        // dispatches a JS click event in the same view
-                        // coordinates when a runtime is attached (the engine
-                        // translates by the scroll offset internally).
-                        // Listeners may mutate the DOM (the dirty check
-                        // below re-renders) or enqueue navigation.
-                        if let Some(engine) = &state.engine {
-                            let _ = engine.dispatch_click(x, y);
-                        }
+                        handle_pointer(&state.document, state.engine.as_ref(), x, y, modifiers);
                     }
                 }
                 prev_mouse_down = mouse_down;
@@ -1989,9 +2056,10 @@ mod scroll_tests {
 #[cfg(test)]
 mod runtime_tests {
     use super::{
-        document_has_script_elements, load_document, load_page_screen_with_scripting,
-        NavigationRequest, PageRenderState, Screen, Viewport,
+        document_has_script_elements, handle_key, handle_pointer, load_document,
+        load_page_screen_with_scripting, NavigationRequest, PageRenderState, Screen, Viewport,
     };
+    use inoda_core::events::{KeyData, Modifiers};
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -2029,6 +2097,27 @@ mod runtime_tests {
             Screen::Page { state, .. } => state,
             Screen::LoadError => panic!("expected a loaded page, got the error screen"),
             Screen::Skeleton => panic!("expected a loaded page, got the skeleton"),
+        }
+    }
+
+    fn key_data(key: &str) -> KeyData {
+        KeyData {
+            key: key.to_string(),
+            code: key.to_string(),
+            key_code: 0,
+        }
+    }
+
+    fn element_attribute(state: &PageRenderState, id: &str, attribute: &str) -> Option<String> {
+        let doc = state.document.borrow();
+        let node_id = *doc.id_map.get(id).expect("element id");
+        match doc.nodes.get(node_id) {
+            Some(inoda_core::dom::Node::Element(data)) => data
+                .attributes
+                .iter()
+                .find(|(key, _)| key == attribute)
+                .map(|(_, value)| value.clone()),
+            _ => None,
         }
     }
 
@@ -2578,5 +2667,352 @@ mod runtime_tests {
             !dump.contains("data-executed=\"yes\""),
             "headless captures execute boot scripts only: {dump}"
         );
+    }
+
+    #[test]
+    fn runtime_keydown_mutation_reaches_the_dirty_rerender_path() {
+        let path = write_fixture(
+            "keyboard-mutation",
+            "<html><body><p id=\"target\">target</p>\
+             <script>document.addEventListener('keydown', function() {\
+                 document.getElementById('target').setAttribute('data-keydown', 'seen');\
+             });</script></body></html>",
+        );
+        let viewport = Viewport::default();
+        let mut state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            viewport,
+            true,
+        ));
+        state.document.borrow_mut().dirty = false;
+
+        let prevented = handle_key(
+            &state.document,
+            state.engine.as_ref(),
+            key_data("ArrowLeft"),
+            Modifiers::default(),
+            None,
+        );
+        assert!(!prevented);
+        assert!(state.document.borrow().dirty);
+        assert_eq!(
+            element_attribute(&state, "target", "data-keydown").as_deref(),
+            Some("seen")
+        );
+        state.rerender(viewport).expect("dirty rerender");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn runtime_typing_emits_input_events_and_enter_emits_change() {
+        let path = write_fixture(
+            "keyboard-typing",
+            "<html><body><input id=\"field\">\
+             <script>\
+             var field = document.getElementById('field');\
+             var inputs = 0; var changes = 0;\
+             field.addEventListener('input', function() {\
+                 inputs += 1; field.setAttribute('data-inputs', String(inputs));\
+             });\
+             field.addEventListener('change', function() {\
+                 changes += 1; field.setAttribute('data-changes', String(changes));\
+             });\
+             </script></body></html>",
+        );
+        let state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        ));
+        let engine = state.engine.as_ref().expect("runtime");
+
+        assert!(!handle_key(
+            &state.document,
+            Some(engine),
+            key_data("Tab"),
+            Modifiers::default(),
+            None,
+        ));
+        for key in ["a", "b", "Enter"] {
+            assert!(!handle_key(
+                &state.document,
+                Some(engine),
+                key_data(key),
+                Modifiers::default(),
+                None,
+            ));
+        }
+
+        assert_eq!(
+            element_attribute(&state, "field", "data-inputs").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            element_attribute(&state, "field", "data-changes").as_deref(),
+            Some("1")
+        );
+        let field = *state.document.borrow().id_map.get("field").expect("field");
+        assert_eq!(
+            state
+                .document
+                .borrow()
+                .input_value(field)
+                .expect("live value")
+                .value,
+            "ab"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn prevented_arrow_down_blocks_the_shell_scroll_default() {
+        let path = write_fixture(
+            "keyboard-scroll-gate",
+            "<html><body><div style=\"height:500px\">spacer</div>\
+             <p>scroll content</p>\
+             <script>globalThis.__block = true;\
+             document.addEventListener('keydown', function(e) {\
+                 if (e.key === 'ArrowDown' && globalThis.__block) e.preventDefault();\
+             });</script></body></html>",
+        );
+        let state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        ));
+        let engine = state.engine.as_ref().expect("runtime");
+
+        let prevented = handle_key(
+            &state.document,
+            Some(engine),
+            key_data("ArrowDown"),
+            Modifiers::default(),
+            Some(40.0),
+        );
+        assert!(prevented);
+        assert_eq!(state.document.borrow().scroll_y(), 0.0);
+
+        engine
+            .execute_script("globalThis.__block = false;")
+            .expect("enable scrolling");
+        let prevented = handle_key(
+            &state.document,
+            Some(engine),
+            key_data("ArrowDown"),
+            Modifiers::default(),
+            Some(40.0),
+        );
+        assert!(!prevented);
+        assert_eq!(state.document.borrow().scroll_y(), 40.0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn keyup_listener_error_does_not_reenable_the_scroll_default() {
+        let path = write_fixture(
+            "keyboard-keyup-error",
+            "<html><body><div style=\"height:500px\">spacer</div>\
+             <p>scroll content</p>\
+             <script>document.addEventListener('keydown', function(e) {\
+                 if (e.key === 'ArrowDown') e.preventDefault();\
+             });\
+             document.addEventListener('keyup', function() {\
+                 throw new Error('keyup failed');\
+             });</script></body></html>",
+        );
+        let state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        ));
+        let engine = state.engine.as_ref().expect("runtime");
+
+        let prevented = handle_key(
+            &state.document,
+            Some(engine),
+            key_data("ArrowDown"),
+            Modifiers::default(),
+            Some(40.0),
+        );
+        assert!(prevented);
+        assert_eq!(state.document.borrow().scroll_y(), 0.0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn no_runtime_key_path_still_traverses_focus_and_scrolls() {
+        let path = write_fixture(
+            "keyboard-no-runtime",
+            "<html><body><input id=\"field\"><button id=\"button\">next</button>\
+             <div style=\"height:500px\">spacer</div></body></html>",
+        );
+        let state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        ));
+        assert!(state.engine.is_none());
+
+        assert!(!handle_key(
+            &state.document,
+            None,
+            key_data("Tab"),
+            Modifiers::default(),
+            None,
+        ));
+        assert_eq!(
+            state.document.borrow().active_element,
+            Some(*state.document.borrow().id_map.get("field").expect("field"))
+        );
+        assert!(!handle_key(
+            &state.document,
+            None,
+            key_data("Tab"),
+            Modifiers::default(),
+            None,
+        ));
+        assert_eq!(
+            state.document.borrow().active_element,
+            Some(
+                *state
+                    .document
+                    .borrow()
+                    .id_map
+                    .get("button")
+                    .expect("button")
+            )
+        );
+
+        assert!(!handle_key(
+            &state.document,
+            None,
+            key_data("ArrowDown"),
+            Modifiers::default(),
+            Some(40.0),
+        ));
+        assert_eq!(state.document.borrow().scroll_y(), 40.0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn throwing_key_listener_is_logged_and_treated_as_not_prevented() {
+        let path = write_fixture(
+            "keyboard-throw",
+            "<html><body><input id=\"field\">\
+             <script>document.addEventListener('keydown', function() {\
+                 throw new Error('keyboard listener failed');\
+             });</script></body></html>",
+        );
+        let state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        ));
+        let engine = state.engine.as_ref().expect("runtime");
+        let field = *state.document.borrow().id_map.get("field").expect("field");
+        state.document.borrow_mut().focus_node(field);
+
+        let prevented = handle_key(
+            &state.document,
+            Some(engine),
+            key_data("a"),
+            Modifiers::default(),
+            None,
+        );
+        assert!(!prevented);
+        assert_eq!(
+            state
+                .document
+                .borrow()
+                .input_value(field)
+                .expect("live value")
+                .value,
+            "a",
+            "the fail-open default action still types"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pointer_path_commits_change_before_dispatching_click() {
+        let path = write_fixture(
+            "keyboard-pointer-order",
+            "<html><body><input id=\"field\" style=\"width:40px;height:20px\">\
+             <button id=\"button\">go</button>\
+             <script>\
+             var field = document.getElementById('field');\
+             var button = document.getElementById('button');\
+             field.addEventListener('change', function() {\
+                 button.setAttribute('data-order', 'change');\
+             });\
+             button.addEventListener('click', function() {\
+                 var order = button.getAttribute('data-order') || '';\
+                 button.setAttribute('data-order', order + ',click');\
+             });\
+             </script></body></html>",
+        );
+        let state = as_page(load_page_screen_with_scripting(
+            path.to_str().expect("utf8"),
+            Viewport::default(),
+            true,
+        ));
+        let engine = state.engine.as_ref().expect("runtime");
+        handle_key(
+            &state.document,
+            Some(engine),
+            key_data("Tab"),
+            Modifiers::default(),
+            None,
+        );
+        handle_key(
+            &state.document,
+            Some(engine),
+            key_data("a"),
+            Modifiers::default(),
+            None,
+        );
+
+        let center = |id: &str| {
+            let doc = state.document.borrow();
+            let node_id = *doc.id_map.get(id).expect("element id");
+            let taffy = match doc.nodes.get(node_id) {
+                Some(inoda_core::dom::Node::Element(data)) => {
+                    data.taffy_node.expect("element layout")
+                }
+                _ => panic!("element"),
+            };
+            let layout = doc.taffy_tree.layout(taffy).expect("element layout");
+            (
+                layout.location.x + layout.size.width / 2.0,
+                layout.location.y + layout.size.height / 2.0,
+            )
+        };
+        handle_pointer(
+            &state.document,
+            Some(engine),
+            1000.0,
+            1000.0,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            element_attribute(&state, "button", "data-order"),
+            None,
+            "a pointer press without a focus change does not commit"
+        );
+        assert!(state.document.borrow().pending_input_change().is_some());
+
+        let (button_x, button_y) = center("button");
+        handle_pointer(
+            &state.document,
+            Some(engine),
+            button_x,
+            button_y,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            element_attribute(&state, "button", "data-order").as_deref(),
+            Some("change,click")
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

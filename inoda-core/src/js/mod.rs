@@ -5,6 +5,7 @@
 //! - `document.getElementById`, `document.querySelector` (return native `NodeHandle` objects)
 //! - `document.createElement`, `document.appendChild` (mutate the arena DOM)
 //! - `document.activeElement` (focused element or null; the task-1.6 focus model)
+//! - `keydown`/`keyup` keyboard events plus text-input `input`/`change` events (task 1.10)
 //! - `scrollY` (getter property), `scrollTo(x, y)`, `scrollBy(x, y)` (document scroll state; the scroll event dispatches through the standard path on change; plan task 1.7)
 //! - `element.addEventListener` / `document.addEventListener` (listener registries with `{capture, once, passive}` options; invoked by the event dispatch below; element stores are keyed by node identity so they survive wrapper collection)
 //! - `element.removeEventListener` / `document.removeEventListener` (exact type + callback + capture match)
@@ -97,8 +98,30 @@
 //! removals affect only later dispatches); `once` entries auto-remove;
 //! `stopPropagation` skips remaining nodes and phases
 //! (`stopImmediatePropagation` is out of scope); the flags read back as
-//! [`DispatchResult`]. Keyboard events reach JS with 1.10 (the engine-side
-//! keyboard constructor lives in `events::Event::keyboard` for task 1.6).
+//! [`DispatchResult`].
+//!
+//! **Keyboard events and text input (plan task 1.10):**
+//! `JsEngine::dispatch_keyboard` dispatches keydown at the focused element
+//! (or the arena root), runs the default actions when keydown is not
+//! prevented, then dispatches keyup at the target re-resolved after those
+//! actions. A throwing keydown or default-action listener is fail-open: the
+//! error reaches the host, the default action still runs, and the key counts
+//! as not prevented. A keyup listener error is logged by the engine and does
+//! not replace the already-computed keydown result. The
+//! engine's minimal typing model accepts single-character text and
+//! Backspace in enabled, editable `input` elements of type text, password,
+//! search, tel, email, or url. It appends to a live value seeded from the
+//! `value` attribute, emits `input` only for an actual change, and commits
+//! `change` on Enter, Tab-away, or a pointer path that changes focus, through one pending
+//! input pointer. Value-only edits do not mark the document dirty because
+//! control values are not rendered until task 5.1. The live value is capped
+//! at an interim 4 KiB per field pending task 1.16's budgeted cap. Current
+//! divergences are explicit: modifier keys do not emit their own events,
+//! `maxlength` is not enforced, `autofocus` is not honored, arrow keys still
+//! scroll while a text field is focused, passive listeners are stored but not
+//! enforced, and the JS `value` property does
+//! not exist until task 5.1. The `js::tests` keyboard cases cover dispatch,
+//! bubbling, failure, commit ordering, cleanup, and the cap.
 //!
 //! **Scrolling (plan task 1.7):** `scrollY` is a getter property over the
 //! `_scrollYRaw` native, and `scrollTo(x, y)`/`scrollBy(x, y)` are globals
@@ -170,8 +193,9 @@
 //! single-threaded. All JS operations are synchronous and serialized through the
 //! RefCell borrow. Reentrancy (a JS callback triggering another borrow) would panic,
 //! but the cooperative event loop architecture prevents this: `pump()` fires one
-//! callback at a time, and `dispatch_click` borrows for the hit-test, releases,
-//! then borrows for JS execution. No callback can overlap with another borrow.
+//! callback at a time, and the click/keyboard entries borrow for target
+//! resolution or state mutation, release, then borrow for JS execution. No
+//! callback can overlap with another borrow.
 //!
 //! **Design decision — dual FinalizationRegistry:** `__nodeRegistry` and
 //! `__ephemeralRegistry` pair every `js_handles += 1` with exactly one GC decrement.
@@ -491,6 +515,137 @@ impl JsEngine {
             Some(node_id) => self.dispatch_event(crate::events::Event::new("click", node_id)),
             None => Ok(DispatchResult::default()),
         }
+    }
+
+    /// Dispatches one key press through the task-1.10 keyboard path.
+    ///
+    /// The keydown target is the focused element, or the arena root when
+    /// nothing is focused. Unless keydown is default-prevented, the engine
+    /// runs its minimal text-input default actions. Keyup is always
+    /// dispatched and re-resolves its target after the default actions, so a
+    /// Tab focus move makes keyup target the newly focused element.
+    pub fn dispatch_keyboard(
+        &self,
+        key: crate::events::KeyData,
+        modifiers: crate::events::Modifiers,
+    ) -> Result<DispatchResult, JsEngineError> {
+        let keydown_event = {
+            let doc = self.document.borrow();
+            doc.keyboard_event(key.clone(), modifiers)
+        };
+        let (keydown_result, mut first_error) = match self.dispatch_event(keydown_event) {
+            Ok(result) => (result, None),
+            Err(error) => (DispatchResult::default(), Some(error)),
+        };
+
+        if !keydown_result.default_prevented {
+            if let Err(error) = self.run_keyboard_default_actions(&key, modifiers) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+
+        let keyup_event = {
+            let doc = self.document.borrow();
+            let mut event = doc.keyboard_event(key.clone(), modifiers);
+            event.event_type = "keyup".to_string();
+            event
+        };
+        if let Err(error) = self.dispatch_event(keyup_event) {
+            println!("[JS console.error] keyup dispatch failed: {error}");
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(keydown_result),
+        }
+    }
+
+    fn run_keyboard_default_actions(
+        &self,
+        key: &crate::events::KeyData,
+        modifiers: crate::events::Modifiers,
+    ) -> Result<(), JsEngineError> {
+        if modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return Ok(());
+        }
+
+        match key.key.as_str() {
+            "Tab" => {
+                let change_result = self.flush_input_change_result();
+                {
+                    let mut doc = self.document.borrow_mut();
+                    doc.traverse_focus(!modifiers.shift);
+                }
+                change_result.map(|_| ())
+            }
+            "Enter" => self.flush_input_change_result().map(|_| ()),
+            _ => self.apply_text_input_key(key),
+        }
+    }
+
+    fn apply_text_input_key(&self, key: &crate::events::KeyData) -> Result<(), JsEngineError> {
+        let target = {
+            let doc = self.document.borrow();
+            doc.active_element
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let edit = {
+            let mut doc = self.document.borrow_mut();
+            doc.edit_input_value(target, key)
+        };
+        match edit {
+            crate::dom::InputEdit::Unchanged => Ok(()),
+            crate::dom::InputEdit::CapacityExceeded(node_id) => {
+                self.console_warn(&format!(
+                    "input value limit of {} bytes reached; insertion ignored (node {})",
+                    crate::dom::MAX_INPUT_VALUE_BYTES,
+                    node_id.into_raw_parts().0
+                ));
+                Ok(())
+            }
+            crate::dom::InputEdit::Input(node_id) => self
+                .dispatch_event(crate::events::Event::new("input", node_id))
+                .map(|_| ()),
+        }
+    }
+
+    /// Commits the pending dirty input with a bubbling `change` event.
+    ///
+    /// Returns whether a pending change was committed. A listener error is
+    /// reported through the console sink; the commit state is still cleared
+    /// so the same edit is not replayed on every later flush.
+    pub fn flush_input_change(&self) -> bool {
+        match self.flush_input_change_result() {
+            Ok(fired) => fired,
+            Err(error) => {
+                println!("[JS console.error] change dispatch failed: {error}");
+                true
+            }
+        }
+    }
+
+    fn flush_input_change_result(&self) -> Result<bool, JsEngineError> {
+        let target = {
+            let doc = self.document.borrow();
+            doc.pending_input_change_for_commit()
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let result = self.dispatch_event(crate::events::Event::new("change", target));
+        {
+            let mut doc = self.document.borrow_mut();
+            doc.complete_input_change(target);
+        }
+        result.map(|_| true)
+    }
+
+    fn console_warn(&self, message: &str) {
+        println!("[JS console.warn] {message}");
     }
 
     /// Event-shaped dispatch entry: computes the propagation path engine-side
@@ -2064,8 +2219,8 @@ impl JsEngine {
                     // document.__listeners over a globalThis.__windowListeners
                     // store with the same {capture, once, passive} option
                     // semantics (registration never crosses the bridge).
-                    // `passive` is stored for parity; nothing to opt out of
-                    // in v1.
+                    // `passive` is stored for parity but is not enforced in v1;
+                    // a passive keydown listener can currently cancel defaults.
                     window.addEventListener = function(eventType, cb, options) {
                         globalThis.__windowListeners = globalThis.__windowListeners || {};
                         globalThis.__windowListeners[eventType] =
@@ -2594,6 +2749,25 @@ mod tests {
             .expect("read global")
     }
 
+    fn key_data(key: &str) -> KeyData {
+        KeyData {
+            key: key.to_string(),
+            code: key.to_string(),
+            key_code: 0,
+        }
+    }
+
+    fn focus_id(engine: &JsEngine, id: &str) -> NodeId {
+        let node_id = {
+            let doc = engine.document.borrow();
+            *doc.id_map
+                .get(id)
+                .unwrap_or_else(|| panic!("missing id {id}"))
+        };
+        engine.document.borrow_mut().focus_node(node_id);
+        node_id
+    }
+
     /// Records every resource request without touching the document.
     #[derive(Default)]
     struct RecordingLoader {
@@ -2987,6 +3161,538 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_dispatch_bubbles_from_focused_input_to_window() {
+        let doc =
+            crate::html::parse_html("<body><div id=\"wrap\"><input id=\"field\"></div></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "globalThis.__order = [];\
+                 var field = document.getElementById('field');\
+                 field.addEventListener('keydown', function(e) {\
+                     globalThis.__order.push('field');\
+                     globalThis.__key = [e.type, e.key, e.code, String(e.keyCode),\
+                         String(e.ctrlKey), String(e.altKey), String(e.shiftKey),\
+                         String(e.metaKey), String(e.target === field)].join('|');\
+                 });\
+                 document.getElementById('wrap').addEventListener('keydown', function() {\
+                     globalThis.__order.push('wrap');\
+                 });\
+                 document.addEventListener('keydown', function() {\
+                     globalThis.__order.push('document');\
+                 });\
+                 window.addEventListener('keydown', function() {\
+                     globalThis.__order.push('window');\
+                 });",
+            )
+            .expect("register keyboard listeners");
+
+        let result = engine
+            .dispatch_keyboard(
+                KeyData {
+                    key: "A".to_string(),
+                    code: "KeyA".to_string(),
+                    key_code: 65,
+                },
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            )
+            .expect("dispatch keyboard");
+        assert!(!result.default_prevented);
+        assert_eq!(
+            read_global(&engine, "__order"),
+            "field,wrap,document,window"
+        );
+        assert_eq!(
+            read_global(&engine, "__key"),
+            "keydown|A|KeyA|65|true|false|true|false|true"
+        );
+    }
+
+    #[test]
+    fn prevented_keydown_skips_insertion_but_still_dispatches_keyup() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let field = focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "globalThis.__events = [];\
+                 var field = document.getElementById('field');\
+                 field.addEventListener('keydown', function(e) {\
+                     globalThis.__events.push('down:' + e.key + ':' + e.code);\
+                     e.preventDefault();\
+                 });\
+                 field.addEventListener('keyup', function(e) {\
+                     globalThis.__events.push('up:' + e.key + ':' + e.code);\
+                 });",
+            )
+            .expect("register keyboard listeners");
+
+        let result = engine
+            .dispatch_keyboard(
+                KeyData {
+                    key: "a".to_string(),
+                    code: "KeyA".to_string(),
+                    key_code: 65,
+                },
+                Modifiers::default(),
+            )
+            .expect("dispatch keyboard");
+        assert!(result.default_prevented);
+        assert_eq!(read_global(&engine, "__events"), "down:a:KeyA,up:a:KeyA");
+        assert!(engine.document.borrow().input_value(field).is_none());
+    }
+
+    #[test]
+    fn keyup_listener_error_does_not_discard_keydown_prevention() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "document.getElementById('field').addEventListener('keydown', function(e) {\
+                     e.preventDefault();\
+                 });\
+                 document.getElementById('field').addEventListener('keyup', function() {\
+                     throw new Error('keyup failed');\
+                 });",
+            )
+            .expect("register keyboard listeners");
+
+        let result = engine
+            .dispatch_keyboard(key_data("ArrowDown"), Modifiers::default())
+            .expect("keyup errors are reported without replacing the keydown result");
+        assert!(result.default_prevented);
+    }
+
+    #[test]
+    fn tab_keyup_targets_the_newly_focused_element() {
+        let doc = crate::html::parse_html(
+            "<body><input id=\"first\"><button id=\"second\">next</button></body>",
+        );
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "first");
+        engine
+            .execute_script(
+                "globalThis.__keyups = [];\
+                 document.getElementById('first').addEventListener('keyup', function() {\
+                     globalThis.__keyups.push('first');\
+                 });\
+                 document.getElementById('second').addEventListener('keyup', function() {\
+                     globalThis.__keyups.push('second');\
+                 });",
+            )
+            .expect("register keyup listeners");
+
+        engine
+            .dispatch_keyboard(key_data("Tab"), Modifiers::default())
+            .expect("dispatch Tab");
+        assert_eq!(read_global(&engine, "__keyups"), "second");
+        assert_eq!(
+            engine.document.borrow().active_element,
+            Some(
+                *engine
+                    .document
+                    .borrow()
+                    .id_map
+                    .get("second")
+                    .expect("second")
+            )
+        );
+    }
+
+    #[test]
+    fn throwing_keydown_listener_is_fail_open_and_default_action_still_runs() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let field = focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "document.addEventListener('keydown', function() {\
+                     throw new Error('listener failed');\
+                 });",
+            )
+            .expect("register throwing listener");
+
+        let result = engine.dispatch_keyboard(key_data("a"), Modifiers::default());
+        assert!(result.is_err(), "the listener error must reach the caller");
+        let doc = engine.document.borrow();
+        let value = doc.input_value(field).expect("default action ran");
+        assert_eq!(value.value, "a");
+        assert!(value.dirty);
+        assert_eq!(doc.pending_input_change(), Some(field));
+    }
+
+    #[test]
+    fn keydown_listener_can_remove_the_focused_input_before_default_action() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "document.addEventListener('keydown', function() {\
+                     var field = document.getElementById('field');\
+                     field.parentNode.removeChild(field);\
+                 });",
+            )
+            .expect("register removing listener");
+
+        engine
+            .dispatch_keyboard(key_data("a"), Modifiers::default())
+            .expect("dispatch keyboard");
+        let doc = engine.document.borrow();
+        assert_eq!(doc.active_element, None);
+        assert_eq!(doc.input_value_count(), 0);
+        assert_eq!(doc.pending_input_change(), None);
+    }
+
+    #[test]
+    fn committed_text_chunk_reuses_the_live_input_write_unit() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let field = focus_id(&engine, "field");
+        let edit = engine
+            .document
+            .borrow_mut()
+            .append_input_text(field, "ab");
+        assert_eq!(edit, crate::dom::InputEdit::Input(field));
+        let doc = engine.document.borrow();
+        let value = doc.input_value(field).expect("live value");
+        assert_eq!(value.value, "ab");
+        assert!(value.dirty);
+        assert_eq!(doc.pending_input_change(), Some(field));
+    }
+
+    #[test]
+    fn typing_appends_seed_and_backspace_is_char_safe() {
+        let doc = crate::html::parse_html("<body><input id=\"field\" value=\"é\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let field = focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "globalThis.__inputs = 0;\
+                 document.getElementById('field').addEventListener('input', function() {\
+                     globalThis.__inputs += 1;\
+                 });",
+            )
+            .expect("register input listener");
+
+        engine
+            .dispatch_keyboard(key_data("ü"), Modifiers::default())
+            .expect("type non-ASCII character");
+        engine
+            .dispatch_keyboard(key_data("Backspace"), Modifiers::default())
+            .expect("backspace");
+        engine
+            .dispatch_keyboard(key_data("Backspace"), Modifiers::default())
+            .expect("backspace");
+        engine
+            .dispatch_keyboard(key_data("Backspace"), Modifiers::default())
+            .expect("no-op backspace");
+        engine
+            .dispatch_keyboard(key_data("Delete"), Modifiers::default())
+            .expect("delete");
+
+        assert_eq!(read_global(&engine, "__inputs"), "3");
+        let doc = engine.document.borrow();
+        let value = doc.input_value(field).expect("live value");
+        assert_eq!(value.value, "");
+        assert!(value.dirty);
+        let attribute = match doc.nodes.get(field) {
+            Some(Node::Element(data)) => data
+                .attributes
+                .iter()
+                .find(|(key, _)| key == "value")
+                .map(|(_, value)| value.as_str()),
+            _ => None,
+        };
+        assert_eq!(
+            attribute,
+            Some("é"),
+            "typing must not mutate the value attribute"
+        );
+    }
+
+    #[test]
+    fn value_only_edits_do_not_mark_the_document_dirty() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "field");
+        engine.document.borrow_mut().dirty = false;
+
+        engine
+            .dispatch_keyboard(key_data("a"), Modifiers::default())
+            .expect("type value");
+        assert!(
+            !engine.document.borrow().dirty,
+            "the value is not rendered until task 5.1"
+        );
+
+        engine
+            .execute_script(
+                "document.getElementById('field').addEventListener('input', function() {\
+                     this.setAttribute('data-counted', 'yes');\
+                 });",
+            )
+            .expect("register mutating listener");
+        engine
+            .dispatch_keyboard(key_data("b"), Modifiers::default())
+            .expect("type value with listener");
+        assert!(
+            engine.document.borrow().dirty,
+            "a listener mutation still marks the document dirty"
+        );
+    }
+
+    #[test]
+    fn enter_commits_one_change_event() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "globalThis.__inputs = 0; globalThis.__changes = 0;\
+                 globalThis.__change = '';\
+                 var field = document.getElementById('field');\
+                 field.addEventListener('input', function() { globalThis.__inputs += 1; });\
+                 field.addEventListener('change', function(e) {\
+                     globalThis.__changes += 1;\
+                     globalThis.__change = [String(e.target === field),\
+                         String(e.key), String(e.ctrlKey)].join('|');\
+                 });",
+            )
+            .expect("register input and change listeners");
+
+        engine
+            .dispatch_keyboard(key_data("a"), Modifiers::default())
+            .expect("type value");
+        engine
+            .dispatch_keyboard(key_data("Enter"), Modifiers::default())
+            .expect("commit with Enter");
+        engine
+            .dispatch_keyboard(key_data("Enter"), Modifiers::default())
+            .expect("commit again");
+
+        assert_eq!(read_global(&engine, "__inputs"), "1");
+        assert_eq!(read_global(&engine, "__changes"), "1");
+        assert_eq!(read_global(&engine, "__change"), "true|undefined|false");
+        let doc = engine.document.borrow();
+        assert_eq!(doc.pending_input_change(), None);
+        assert!(
+            !doc.input_value(*doc.id_map.get("field").expect("field"))
+                .expect("live value")
+                .dirty
+        );
+    }
+
+    #[test]
+    fn tab_commits_change_before_moving_focus() {
+        let doc = crate::html::parse_html(
+            "<body><input id=\"field\"><button id=\"next\">next</button></body>",
+        );
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "globalThis.__activeDuringChange = 'unset';\
+                 document.addEventListener('change', function() {\
+                     var field = document.getElementById('field');\
+                     globalThis.__activeDuringChange = String(document.activeElement === field);\
+                 });",
+            )
+            .expect("register change listener");
+
+        engine
+            .dispatch_keyboard(key_data("a"), Modifiers::default())
+            .expect("type value");
+        engine
+            .dispatch_keyboard(key_data("Tab"), Modifiers::default())
+            .expect("Tab away");
+
+        assert_eq!(read_global(&engine, "__activeDuringChange"), "true");
+        assert_eq!(
+            engine.document.borrow().active_element,
+            Some(*engine.document.borrow().id_map.get("next").expect("next"))
+        );
+    }
+
+    #[test]
+    fn flush_input_change_commits_only_the_pending_input() {
+        let doc = crate::html::parse_html("<body><input id=\"first\"><input id=\"second\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        engine
+            .execute_script(
+                "globalThis.__changes = [];\
+                 document.addEventListener('change', function(e) {\
+                     globalThis.__changes.push(e.target.getAttribute('id'));\
+                 });",
+            )
+            .expect("register change listener");
+
+        focus_id(&engine, "first");
+        engine
+            .dispatch_keyboard(key_data("a"), Modifiers::default())
+            .expect("type first");
+        engine.document.borrow_mut().blur();
+        assert!(engine.flush_input_change());
+        assert!(!engine.flush_input_change());
+
+        focus_id(&engine, "second");
+        engine
+            .dispatch_keyboard(key_data("b"), Modifiers::default())
+            .expect("type second");
+        assert!(engine.flush_input_change());
+        assert!(!engine.flush_input_change());
+
+        assert_eq!(read_global(&engine, "__changes"), "first,second");
+    }
+
+    #[test]
+    fn modifier_chords_and_ineligible_targets_do_not_type() {
+        let doc = crate::html::parse_html(
+            "<body><input id=\"text\" type=\"TEXT\" maxlength=\"2\">\
+             <input id=\"password\" type=\"password\">\
+             <input id=\"checkbox\" type=\"checkbox\">\
+             <input id=\"disabled\" disabled>\
+             <input id=\"readonly\" readonly>\
+             <input id=\"number\" type=\"number\">\
+             <a id=\"link\" href=\"#\">link</a></body>",
+        );
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let text = focus_id(&engine, "text");
+
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+        ] {
+            engine
+                .dispatch_keyboard(key_data("a"), modifiers)
+                .expect("dispatch modifier chord");
+        }
+        assert!(engine.document.borrow().input_value(text).is_none());
+
+        engine
+            .dispatch_keyboard(
+                key_data("a"),
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            )
+            .expect("type shifted text");
+        engine
+            .dispatch_keyboard(key_data("b"), Modifiers::default())
+            .expect("type second character");
+        engine
+            .dispatch_keyboard(key_data("c"), Modifiers::default())
+            .expect("type beyond maxlength");
+        assert_eq!(
+            engine
+                .document
+                .borrow()
+                .input_value(text)
+                .expect("text value")
+                .value,
+            "abc",
+            "maxlength is deliberately unenforced in task 1.10"
+        );
+
+        for id in ["checkbox", "disabled", "readonly", "number", "link"] {
+            focus_id(&engine, id);
+            engine
+                .dispatch_keyboard(key_data("x"), Modifiers::default())
+                .expect("dispatch to ineligible target");
+        }
+        let password = focus_id(&engine, "password");
+        engine
+            .dispatch_keyboard(key_data("x"), Modifiers::default())
+            .expect("type password");
+        assert_eq!(
+            engine
+                .document
+                .borrow()
+                .input_value(password)
+                .expect("password value")
+                .value,
+            "x"
+        );
+        assert_eq!(engine.document.borrow().input_value_count(), 2);
+    }
+
+    #[test]
+    fn input_value_cap_drops_the_insertion() {
+        let seed = "a".repeat(crate::dom::MAX_INPUT_VALUE_BYTES * 2);
+        let doc = crate::html::parse_html(&format!(
+            "<body><input id=\"field\" value=\"{seed}\"></body>"
+        ));
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let field = focus_id(&engine, "field");
+        engine
+            .execute_script(
+                "globalThis.__inputs = 0;\
+                 document.getElementById('field').addEventListener('input', function() {\
+                     globalThis.__inputs += 1;\
+                 });\
+                 globalThis.__pageWarnCalled = false;\
+                 globalThis.console.warn = function() {\
+                     globalThis.__pageWarnCalled = true;\
+                     throw new Error('page warning override must not run');\
+                 };",
+            )
+            .expect("register input listener");
+
+        engine
+            .dispatch_keyboard(key_data("b"), Modifiers::default())
+            .expect("dispatch over-cap insertion");
+        assert_eq!(read_global(&engine, "__inputs"), "0");
+        assert_eq!(read_global(&engine, "__pageWarnCalled"), "false");
+        let doc = engine.document.borrow();
+        let value = doc.input_value(field).expect("seeded value");
+        assert_eq!(value.value.len(), crate::dom::MAX_INPUT_VALUE_BYTES);
+        assert!(value.value.capacity() <= crate::dom::MAX_INPUT_VALUE_BYTES);
+        assert!(!value.dirty);
+    }
+
+    #[test]
+    fn removed_input_value_is_pruned_by_the_gc_sweep() {
+        let doc = crate::html::parse_html("<body><input id=\"field\"></body>");
+        let engine = JsEngine::try_new(doc).expect("try_new");
+        let field = focus_id(&engine, "field");
+        engine
+            .document
+            .borrow_mut()
+            .edit_input_value(field, &key_data("a"));
+        {
+            let mut doc = engine.document.borrow_mut();
+            let parent = doc.parent_of(field).expect("input parent");
+            doc.remove_child(parent, field);
+        }
+        {
+            let doc = engine.document.borrow();
+            assert_eq!(doc.input_value_count(), 1);
+            assert_eq!(doc.pending_input_change(), None);
+        }
+        for _ in 0..60 {
+            engine.pump();
+        }
+        assert_eq!(engine.document.borrow().input_value_count(), 0);
+    }
+
+    #[test]
     fn dispatch_target_with_freed_node_id_reports_unset_flags() {
         let doc = crate::html::parse_html("<body><p>target</p></body>");
         let engine = JsEngine::try_new(doc).expect("try_new");
@@ -3098,8 +3804,8 @@ mod tests {
         engine.dispatch_event(Event::new("ping", p_id)).expect("dispatch 2");
         assert_eq!(read_global(&engine, "__log"), "once,stay,docOnce,stay");
 
-        // passive is accepted and stored (default-action machinery is later);
-        // a passive capture listener still runs in the capture phase.
+        // passive is accepted and stored but not enforced in v1; a passive
+        // capture listener still runs in the capture phase.
         engine
             .execute_script(
                 "globalThis.__log = [];\

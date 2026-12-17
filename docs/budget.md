@@ -14,11 +14,12 @@ or memory use.
   script/style/noscript text still shaped, laid out, and drew as page text);
   those rows remain in Git history. The binary-size table was re-measured at
   the task-1.26 ResourceLoader v2 commit (async loader, discovery, stored
-  resources): the executable and rlib rows below are from that build. The
-  loader also adds an additive `resources_ms` stage to `--perf` and a
+  resources): the executable and rlib rows below were re-measured at the
+  task-1.10 keyboard-events change (parent commit `f89105b`). The loader also
+  adds an additive `resources_ms` stage to `--perf` and a
   `stored_resource_bytes` line to `--mem`; those columns join the
   performance/memory tables at their next refresh, not in this one.
-- **Measurement date:** 2026-11-30, local time.
+- **Measurement date:** 2026-12-16, local time.
 - **Host:** Microsoft Windows 10 Pro.
 - **Toolchain:** `rustc 1.93.1 (01f6ddf75 2026-02-11)`.
 - **Build:** `cargo build --release --manifest-path inoda-desktop/Cargo.toml --config profile.release.debug=0`.
@@ -47,7 +48,7 @@ Single-run host timings are not statistically stabilized benchmark results.
 | Quantity | Value | Provenance |
 |---|---:|---|
 | Physical RAM | 128 MB | estimate: Unisoc SL8521E-class product envelope |
-| Usable RAM | about 105 MB | estimate: owner-supplied target allowance, not measured here |
+| Usable RAM | about 32 MB | estimate: owner-supplied target allowance, not measured here |
 | Logical viewport | 240 x 320 | measured: desktop constants and layout calls |
 | Input | T9 keypad, no touch | estimate: product envelope; desktop input is not the target input |
 
@@ -58,8 +59,8 @@ not establish on-target fit, and no numeric binary-size ceiling is set by Phase 
 
 | Artifact | Bytes | MiB | Provenance |
 |---|---:|---:|---|
-| `inoda-desktop/target/release/inoda-desktop.exe` | 6,850,560 | 6.533 | measured file size |
-| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,571,106 | 4.359 | measured file size |
+| `inoda-desktop/target/release/inoda-desktop.exe` | 6,875,136 | 6.557 | measured file size |
+| `inoda-desktop/target/release/deps/libinoda_core-3d538c5596b1a057.rlib` | 4,649,322 | 4.434 | measured file size |
 
 Compared with the pre-swap baseline, the executable grew by 491,008 bytes (8.6%) and the
 engine rlib by 153,748 bytes (4.0%): html5ever/markup5ever/tendril/web_atoms replaced
@@ -110,6 +111,11 @@ request and execution drains in `pump()`, the shell's discover -> deliver ->
 attach order flip with the shared `Rc<FileResourceLoader>`, and the per-frame
 resource delivery) added 14,336 exe (0.21%) and 61,914 rlib (1.37%) bytes over
 the task-1.9a rows.
+Task 1.10 (the keyboard dispatch entry, the document-side live-input store and
+append-only typing defaults, the shell's extracted key/pointer handlers, and
+the keyboard regression suites) added 24,576 exe (0.36%) and 78,216 rlib
+(1.71%) bytes over the task-1.9b rows. The rlib row is the engine-side cost;
+the executable row also includes the shell merge helpers and their tests.
 The `.rlib` and `.exe`
 are alternative artifacts, not additive sizes: the desktop executable already links the
 engine. The three embedded font files total 1,301,256 bytes and are already included in
